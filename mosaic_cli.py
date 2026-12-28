@@ -212,6 +212,12 @@ def cmd_train(args: argparse.Namespace) -> int:
     for arg_name, dotted in mapping.items():
         val = getattr(args, arg_name, None)
         if val is not None:
+            if arg_name == "steps_per_epoch":
+                v = str(val).strip().lower()
+                if v in ("", "all", "none"):
+                    val = 0
+                else:
+                    val = int(float(v))
             overrides[dotted] = val
     if args.mode:
         overrides["model.mode"] = args.mode
