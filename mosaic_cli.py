@@ -384,8 +384,8 @@ def build_parser() -> argparse.ArgumentParser:
     pt.add_argument("--chunk-size", type=int, default=None)
     pt.add_argument("--batch-size", type=int, default=None)
     pt.add_argument("--epochs", type=int, default=None)
-    pt.add_argument("--steps-per-epoch", type=int, default=None,
-                    help="training steps per epoch (omit or 0 = all training chunks)")
+    pt.add_argument("--steps-per-epoch", type=str, default=None,
+                    help="training steps per epoch ('all' or 0 = all training chunks)")
     pt.add_argument("--checkpoint-dir", default=None)
     pt.add_argument("--resume", nargs="?", const="auto", default=None)
     pt.add_argument("--max-steps", type=int, default=None)
