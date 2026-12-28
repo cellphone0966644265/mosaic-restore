@@ -190,10 +190,13 @@ find "$APP_DEST" -type d -name '__pycache__' -prune -exec rm -rf {} + 2>/dev/nul
 mkdir -p "$APP_DEST/artifacts/logs" \
          "$APP_DEST/artifacts/smoke/datasets" \
          "$APP_DEST/artifacts/smoke/checkpoints" \
-         "$APP_DEST/artifacts/smoke/ram_datasets"
+         "$APP_DEST/artifacts/smoke/ram_datasets" \
+         "$APP_DEST/artifacts/smoke/work_train" \
+         "$APP_DEST/artifacts/smoke/work_infer"
 chmod 0777 "$APP_DEST/artifacts" "$APP_DEST/artifacts/logs" \
             "$APP_DEST/artifacts/smoke" "$APP_DEST/artifacts/smoke/datasets" \
-            "$APP_DEST/artifacts/smoke/checkpoints" "$APP_DEST/artifacts/smoke/ram_datasets"
+            "$APP_DEST/artifacts/smoke/checkpoints" "$APP_DEST/artifacts/smoke/ram_datasets" \
+            "$APP_DEST/artifacts/smoke/work_train" "$APP_DEST/artifacts/smoke/work_infer"
 
 # ---------------------------------------------------------------------------
 # 2. Hardware-independent Python requirements.
