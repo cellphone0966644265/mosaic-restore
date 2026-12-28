@@ -105,11 +105,8 @@ if [ -z "$APP_SRC" ] || [ ! -f "$APP_SRC/scripts/install_app.sh" ]; then
     echo "     Hãy upload cả thư mục mosaic-restore vào /content, hoặc đặt MOSAIC_RESTORE_SRC=/duong/dan/mosaic-restore." >&2
     exit 1
 fi
-if [ -d /content ] && [ -w /content ]; then
-    APP_DEST="/content/mosaic-restore"
-else
-    APP_DEST="/opt/mosaic-restore"
-fi
+# Cài giống bản Debian: app vào /opt/mosaic-restore (chỉ khác GPU/CUDA)
+APP_DEST="/opt/mosaic-restore"
 
 echo "==> Cài Mosaic Restore từ $APP_SRC vào $APP_DEST..."
 MOSAIC_RESTORE_SRC="$APP_SRC" bash "$APP_SRC/scripts/install_app.sh" \
