@@ -40,14 +40,28 @@ if [ -d /content ] && [ ! -e /content/ai ]; then
 fi
 
 # ---------- 3. Tạo Python venv ----------
+if [ -x "$VENV/bin/python" ] && ! "$VENV/bin/python" -m pip --version >/dev/null 2>&1; then
+    echo "==> Venv hỏng/thiếu pip, tạo lại..."
+    rm -rf "$VENV"
+fi
 if [ ! -x "$VENV/bin/python" ]; then
     echo "==> Tạo venv tại $VENV..."
     if ! python3 -m venv "$VENV" 2>/dev/null; then
-        echo "==> Thiếu module venv, cài python3-venv bằng apt..."
-        apt-get update
-        apt-get install -y python3-venv
-        python3 -m venv "$VENV"
+        echo "==> Thiếu module venv, thử tạo venv không kèm pip..."
+        python3 -m venv --without-pip "$VENV" 2>/dev/null || {
+            echo "==> Cài python3-venv bằng apt..."
+            apt-get update
+            apt-get install -y python3-venv || true
+            python3 -m venv --without-pip "$VENV" 2>/dev/null || python3 -m venv "$VENV"
+        }
     fi
+fi
+# Đảm bảo pip có trong venv (Colab có thể có python version mismatch với gói venv của apt)
+if ! "$VENV/bin/python" -m pip --version >/dev/null 2>&1; then
+    echo "==> Cài pip vào venv..."
+    curl -sS https://bootstrap.pypa.io/get-pip.py -o /tmp/get-pip.py
+    "$VENV/bin/python" /tmp/get-pip.py --upgrade
+    rm -f /tmp/get-pip.py
 fi
 
 # ---------- 3b. Công cụ hệ thống cần cho app (ffmpeg, tkinter) ----------
