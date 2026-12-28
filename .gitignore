@@ -6,7 +6,6 @@ __pycache__/
 artifacts/logs/
 artifacts/smoke/datasets/
 artifacts/smoke/ram_datasets/
-artifacts/smoke/checkpoints/
 artifacts/smoke/preview/
 *.mp4
 *.mkv
