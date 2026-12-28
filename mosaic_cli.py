@@ -155,6 +155,78 @@ def _extract_progress_printer():
     return cb
 
 
+def _train_progress_printer():
+    last_len = [0]
+    def cb(ev: dict[str, Any]) -> None:
+        stage = ev.get("stage")
+        if stage == "log":
+            msg = str(ev.get("line") or ev.get("message") or "")
+            if not msg:
+                return
+            # update one line in place for step/epoch progress
+            low = msg.lower()
+            is_progress = ("step" in low and ("loss" in low or "lr" in low or "eta" in low)) or low.startswith("epoch ")
+            if is_progress:
+                pad = max(0, last_len[0] - len(msg))
+                print("\r" + msg + (" " * pad), end="", file=sys.stderr, flush=True)
+                last_len[0] = len(msg)
+            else:
+                if last_len[0]:
+                    print(file=sys.stderr)
+                    last_len[0] = 0
+                print(msg, file=sys.stderr, flush=True)
+            return
+        # structured progress events
+        parts = []
+        if ev.get("epoch") is not None: parts.append(f"epoch {ev.get('epoch')}/{ev.get('epochs','?')}")
+        if ev.get("step") is not None: parts.append(f"step {ev.get('step')}")
+        if ev.get("global_step") is not None: parts.append(f"global_step={ev.get('global_step')}")
+        if ev.get("loss") is not None: parts.append(f"loss={float(ev.get('loss')):.4f}")
+        if ev.get("lr") is not None: parts.append(f"lr={float(ev.get('lr')):.2e}")
+        if parts:
+            msg = " | ".join(parts)
+            pad = max(0, last_len[0] - len(msg))
+            print("\r" + msg + (" " * pad), end="", file=sys.stderr, flush=True)
+            last_len[0] = len(msg)
+    return cb
+
+
+def _infer_progress_printer():
+    last_len = [0]
+    def cb(ev: dict[str, Any]) -> None:
+        stage = ev.get("stage")
+        if stage == "log":
+            msg = str(ev.get("line") or ev.get("message") or "")
+            if msg:
+                if last_len[0]:
+                    print(file=sys.stderr)
+                    last_len[0] = 0
+                print(msg, file=sys.stderr, flush=True)
+            return
+        done = ev.get("done") or ev.get("frame") or ev.get("frames_done")
+        total = ev.get("total") or ev.get("total_frames")
+        pct = ev.get("pct")
+        if pct is None and done is not None and total:
+            try: pct = 100.0 * float(done) / float(total)
+            except Exception: pct = None
+        parts = []
+        if pct is not None: parts.append(f"[{float(pct):5.1f}%]")
+        if done is not None and total: parts.append(f"{done}/{total} frames")
+        elif done is not None: parts.append(f"frame {done}")
+        if ev.get("fps") is not None: parts.append(f"{float(ev.get('fps')):.2f} fps")
+        if ev.get("eta") is not None: parts.append(f"ETA {float(ev.get('eta')):.1f}s")
+        if ev.get("message") and not parts: parts.append(str(ev.get("message")))
+        if parts:
+            msg = " ".join(parts)
+            pad = max(0, last_len[0] - len(msg))
+            print("\r" + msg + (" " * pad), end="", file=sys.stderr, flush=True)
+            last_len[0] = len(msg)
+            if pct is not None and float(pct) >= 100.0:
+                print(file=sys.stderr)
+                last_len[0] = 0
+    return cb
+
+
 def cmd_prepare_dataset(args: argparse.Namespace) -> int:
     from adapters import get_adapter
     from core.video_dataset import extract_video_to_dataset
@@ -251,7 +323,8 @@ def cmd_train(args: argparse.Namespace) -> int:
     elif getattr(args, "dataset_dir", None):
         raise ValueError("--dataset-dir requires --video")
 
-    result = train_from_config(args.config, overrides, max_steps=args.max_steps)
+    result = train_from_config(args.config, overrides, max_steps=args.max_steps, progress_cb=_train_progress_printer())
+    print(file=sys.stderr)
     if extraction is not None:
         result["video_extraction"] = extraction
         result["dataset_root"] = extraction["output"]
@@ -319,7 +392,9 @@ def cmd_infer(args: argparse.Namespace) -> int:
         cfg,
         dry_run=args.dry_run,
         strict_format=args.strict_format,
+        progress_cb=_infer_progress_printer(),
     )
+    print(file=sys.stderr)
     _print_json(result)
     return 0
 
