@@ -92,30 +92,18 @@ copy_runtime_tree() {
     local src="$1" dst="$2" d ck
     install -d -m 0755 \
         "$dst/core" "$dst/adapters" "$dst/configs" "$dst/assets" \
-        "$dst/artifacts/smoke/checkpoints" "$dst/artifacts/smoke/dataset" \
-        "$dst/artifacts/smoke/preview"
+        "$dst/artifacts"
     cp "$src/mosaic_gui.py" "$src/mosaic_cli.py" "$dst/"
     cp "$src"/core/*.py "$dst/core/"
     cp "$src"/adapters/*.py "$dst/adapters/"
     cp "$src"/configs/*.yaml "$dst/configs/"
     cp "$src/assets/icon.png" "$dst/assets/"
-    if [ -f "$src/artifacts/smoke/input_test.mp4" ]; then
-        cp "$src/artifacts/smoke/input_test.mp4" "$dst/artifacts/smoke/"
+    # Copy full artifacts tree (checkpoints/datasets/previews/log dirs) so
+    # paths match the app defaults after install.
+    if [ -d "$src/artifacts" ]; then
+        cp -a "$src/artifacts/." "$dst/artifacts/"
     fi
-    for ck in best.pt last.pt; do
-        if [ -f "$src/artifacts/smoke/checkpoints/$ck" ]; then
-            cp "$src/artifacts/smoke/checkpoints/$ck" "$dst/artifacts/smoke/checkpoints/"
-        fi
-    done
-    if [ -f "$src/artifacts/smoke/dataset/dataset.json" ]; then
-        cp "$src/artifacts/smoke/dataset/dataset.json" "$dst/artifacts/smoke/dataset/"
-        for d in "$src"/artifacts/smoke/dataset/sample_*; do
-            [ -d "$d" ] && cp -a "$d" "$dst/artifacts/smoke/dataset/"
-        done
-    fi
-    if [ -f "$src/artifacts/smoke/preview/final_panels.png" ]; then
-        cp "$src/artifacts/smoke/preview/final_panels.png" "$dst/artifacts/smoke/preview/"
-    fi
+    mkdir -p "$dst/artifacts/logs" "$dst/artifacts/smoke/checkpoints" "$dst/artifacts/smoke/datasets" "$dst/artifacts/smoke/ram_datasets"
 }
 
 mkdir -p "$(dirname "$APP_DEST")"
