@@ -1,0 +1,913 @@
+{
+  "chunks": [
+    {
+      "chunk": 0,
+      "num_regions": 1,
+      "modes": [
+        "near"
+      ],
+      "counts_per_frame": [
+        1,
+        1,
+        1,
+        1,
+        1,
+        1
+      ],
+      "tracks": [
+        {
+          "kind": "ellipse",
+          "center0": [
+            0.0,
+            0.0,
+            1.0
+          ],
+          "rx_deg": 19.855877972100444,
+          "ry_deg": 16.127165179256576,
+          "rotation0": 1.8186031767609407,
+          "artifact": "blur",
+          "artifact_params": {
+            "angle_deg": 147.08371423829027,
+            "length_deg": 6.532947440723305,
+            "steps": 5
+          },
+          "mode": "near",
+          "vel_deg": [
+            0.17833224966656552,
+            0.7759043834215474
+          ]
+        }
+      ],
+      "mask_pixels_total": 3676
+    },
+    {
+      "chunk": 1,
+      "num_regions": 2,
+      "modes": [
+        "far",
+        "near"
+      ],
+      "counts_per_frame": [
+        2,
+        2,
+        2,
+        2,
+        2,
+        2
+      ],
+      "tracks": [
+        {
+          "kind": "ellipse",
+          "center0": [
+            0.23937903126182436,
+            0.706722850984859,
+            0.6657630894604953
+          ],
+          "rx_deg": 7.994889085750045,
+          "ry_deg": 5.4250886957079345,
+          "rotation0": 2.757693036151033,
+          "artifact": "pixelate",
+          "artifact_params": {
+            "block_deg": 5.414740832765586
+          },
+          "mode": "far",
+          "vel_deg": [
+            -0.06554627826349167,
+            1.176384798929115
+          ]
+        },
+        {
+          "kind": "ellipse",
+          "center0": [
+            0.0,
+            0.0,
+            1.0
+          ],
+          "rx_deg": 18.224427358937717,
+          "ry_deg": 14.627957341819984,
+          "rotation0": 0.4618149728746301,
+          "artifact": "quantize",
+          "artifact_params": {
+            "levels": 4
+          },
+          "mode": "near",
+          "vel_deg": [
+            0.7482438692776976,
+            -0.6094322550144133
+          ]
+        }
+      ],
+      "mask_pixels_total": 4126
+    },
+    {
+      "chunk": 2,
+      "num_regions": 3,
+      "modes": [
+        "far",
+        "near"
+      ],
+      "counts_per_frame": [
+        3,
+        3,
+        3,
+        3,
+        3,
+        3
+      ],
+      "tracks": [
+        {
+          "kind": "ellipse",
+          "center0": [
+            0.25178948304513343,
+            -0.9540911391997724,
+            0.16221021647339312
+          ],
+          "rx_deg": 6.121270391900976,
+          "ry_deg": 4.649508191223599,
+          "rotation0": 1.9859281256952217,
+          "artifact": "pixelate",
+          "artifact_params": {
+            "block_deg": 6.631175244629484
+          },
+          "mode": "far",
+          "vel_deg": [
+            -0.40117850103845926,
+            0.39136929713679
+          ]
+        },
+        {
+          "kind": "polygon",
+          "center0": [
+            0.0,
+            0.0,
+            1.0
+          ],
+          "rx_deg": 13.998284873706927,
+          "ry_deg": 13.146374358651412,
+          "rotation0": 2.545102081665396,
+          "artifact": "pixelate",
+          "artifact_params": {
+            "block_deg": 8.48855421775983
+          },
+          "mode": "near",
+          "vel_deg": [
+            -0.7531915894506714,
+            -0.4382287665861889
+          ]
+        },
+        {
+          "kind": "ellipse",
+          "center0": [
+            0.07093745515235297,
+            0.969565672347403,
+            0.234329435756664
+          ],
+          "rx_deg": 7.277325049956344,
+          "ry_deg": 6.962619422903184,
+          "rotation0": 0.5795762228543313,
+          "artifact": "jpeg",
+          "artifact_params": {
+            "quality": 28
+          },
+          "mode": "far",
+          "vel_deg": [
+            0.7617891589008845,
+            -0.5235288872720318
+          ]
+        }
+      ],
+      "mask_pixels_total": 5329
+    },
+    {
+      "chunk": 3,
+      "num_regions": 3,
+      "modes": [
+        "far",
+        "near"
+      ],
+      "counts_per_frame": [
+        3,
+        3,
+        3,
+        3,
+        3,
+        3
+      ],
+      "tracks": [
+        {
+          "kind": "cap",
+          "center0": [
+            -0.6127003871910293,
+            -0.7660206731008634,
+            0.19444938652015087
+          ],
+          "rx_deg": 4.16578033045428,
+          "ry_deg": 4.16578033045428,
+          "rotation0": 0.023194291027373512,
+          "artifact": "pixelate",
+          "artifact_params": {
+            "block_deg": 8.081778151353888
+          },
+          "mode": "far",
+          "vel_deg": [
+            -0.42370681421500805,
+            0.4017866706684002
+          ]
+        },
+        {
+          "kind": "ellipse",
+          "center0": [
+            0.0,
+            0.0,
+            1.0
+          ],
+          "rx_deg": 10.975560934277823,
+          "ry_deg": 8.960769674817866,
+          "rotation0": 2.963270851322587,
+          "artifact": "pixelate",
+          "artifact_params": {
+            "block_deg": 8.42418993547686
+          },
+          "mode": "near",
+          "vel_deg": [
+            -0.19953520439383612,
+            -0.8793641992816821
+          ]
+        },
+        {
+          "kind": "ellipse",
+          "center0": [
+            0.0,
+            0.0,
+            1.0
+          ],
+          "rx_deg": 19.165198633630734,
+          "ry_deg": 17.051151896427825,
+          "rotation0": 1.0121040771443004,
+          "artifact": "pixelate",
+          "artifact_params": {
+            "block_deg": 8.374273826029391
+          },
+          "mode": "near",
+          "vel_deg": [
+            0.6875228950221343,
+            -0.690523136169464
+          ]
+        }
+      ],
+      "mask_pixels_total": 4180
+    },
+    {
+      "chunk": 4,
+      "num_regions": 1,
+      "modes": [
+        "near"
+      ],
+      "counts_per_frame": [
+        1,
+        1,
+        1,
+        1,
+        1,
+        1
+      ],
+      "tracks": [
+        {
+          "kind": "ellipse",
+          "center0": [
+            0.0,
+            0.0,
+            1.0
+          ],
+          "rx_deg": 18.184478517907213,
+          "ry_deg": 14.36626712804265,
+          "rotation0": 0.6035952206948836,
+          "artifact": "pixelate",
+          "artifact_params": {
+            "block_deg": 7.934091942763255
+          },
+          "mode": "near",
+          "vel_deg": [
+            0.15338804966769393,
+            0.27469468364098726
+          ]
+        }
+      ],
+      "mask_pixels_total": 3057
+    },
+    {
+      "chunk": 5,
+      "num_regions": 1,
+      "modes": [
+        "far"
+      ],
+      "counts_per_frame": [
+        1,
+        1,
+        1,
+        1,
+        1,
+        1
+      ],
+      "tracks": [
+        {
+          "kind": "cap",
+          "center0": [
+            -0.4810070107502753,
+            0.4948099449266595,
+            0.7237370890114453
+          ],
+          "rx_deg": 4.471722131703379,
+          "ry_deg": 4.471722131703379,
+          "rotation0": 0.09266624356593915,
+          "artifact": "blur",
+          "artifact_params": {
+            "angle_deg": 154.6807321063968,
+            "length_deg": 6.858081936241011,
+            "steps": 5
+          },
+          "mode": "far",
+          "vel_deg": [
+            -0.8208802164208293,
+            0.6065257286117559
+          ]
+        }
+      ],
+      "mask_pixels_total": 396
+    },
+    {
+      "chunk": 6,
+      "num_regions": 1,
+      "modes": [
+        "near"
+      ],
+      "counts_per_frame": [
+        1,
+        1,
+        1,
+        1,
+        1,
+        1
+      ],
+      "tracks": [
+        {
+          "kind": "cap",
+          "center0": [
+            0.0,
+            0.0,
+            1.0
+          ],
+          "rx_deg": 13.506568326027544,
+          "ry_deg": 13.506568326027544,
+          "rotation0": 0.23966115855498132,
+          "artifact": "quantize",
+          "artifact_params": {
+            "levels": 7
+          },
+          "mode": "near",
+          "vel_deg": [
+            -0.5411550279954166,
+            -0.2542121023159157
+          ]
+        }
+      ],
+      "mask_pixels_total": 2153
+    },
+    {
+      "chunk": 7,
+      "num_regions": 2,
+      "modes": [
+        "far",
+        "near"
+      ],
+      "counts_per_frame": [
+        2,
+        2,
+        2,
+        2,
+        2,
+        2
+      ],
+      "tracks": [
+        {
+          "kind": "cap",
+          "center0": [
+            -0.1380496912117889,
+            -0.8736078702587029,
+            0.4666385879654436
+          ],
+          "rx_deg": 4.730022805740442,
+          "ry_deg": 4.730022805740442,
+          "rotation0": 1.0184928677727474,
+          "artifact": "pixelate",
+          "artifact_params": {
+            "block_deg": 5.8424568934540915
+          },
+          "mode": "far",
+          "vel_deg": [
+            -1.1697235988754884,
+            -0.05848371016927269
+          ]
+        },
+        {
+          "kind": "polygon",
+          "center0": [
+            0.010722464926395333,
+            -0.016883378244292313,
+            0.999799970136508
+          ],
+          "rx_deg": 17.636152925844776,
+          "ry_deg": 15.49138225381371,
+          "rotation0": 1.7166484450748947,
+          "artifact": "pixelate",
+          "artifact_params": {
+            "block_deg": 5.478354361713076
+          },
+          "mode": "near",
+          "vel_deg": [
+            -0.0594592775816994,
+            0.5303263920964504
+          ]
+        }
+      ],
+      "mask_pixels_total": 2198
+    },
+    {
+      "chunk": 8,
+      "num_regions": 1,
+      "modes": [
+        "far"
+      ],
+      "counts_per_frame": [
+        1,
+        1,
+        1,
+        1,
+        1,
+        1
+      ],
+      "tracks": [
+        {
+          "kind": "cap",
+          "center0": [
+            0.1954057761725167,
+            0.12871859000307295,
+            0.9722387089732836
+          ],
+          "rx_deg": 3.9583151440280453,
+          "ry_deg": 3.9583151440280453,
+          "rotation0": 0.733252694204228,
+          "artifact": "pixelate",
+          "artifact_params": {
+            "block_deg": 4.616490710891293
+          },
+          "mode": "far",
+          "vel_deg": [
+            -0.5589321498860337,
+            0.6763382090048573
+          ]
+        }
+      ],
+      "mask_pixels_total": 294
+    },
+    {
+      "chunk": 9,
+      "num_regions": 1,
+      "modes": [
+        "far"
+      ],
+      "counts_per_frame": [
+        1,
+        1,
+        1,
+        1,
+        1,
+        1
+      ],
+      "tracks": [
+        {
+          "kind": "cap",
+          "center0": [
+            0.6540774263242191,
+            -0.02332023678373396,
+            0.7560680438488565
+          ],
+          "rx_deg": 4.538272090675574,
+          "ry_deg": 4.538272090675574,
+          "rotation0": 1.8782938160821643,
+          "artifact": "jpeg",
+          "artifact_params": {
+            "quality": 30
+          },
+          "mode": "far",
+          "vel_deg": [
+            -0.9893796674944265,
+            -0.06721543321714164
+          ]
+        }
+      ],
+      "mask_pixels_total": 353
+    },
+    {
+      "chunk": 10,
+      "num_regions": 2,
+      "modes": [
+        "far",
+        "near"
+      ],
+      "counts_per_frame": [
+        2,
+        2,
+        2,
+        2,
+        2,
+        2
+      ],
+      "tracks": [
+        {
+          "kind": "ellipse",
+          "center0": [
+            0.7748971834607705,
+            0.08165681416696113,
+            0.6267906506678823
+          ],
+          "rx_deg": 3.8308832044639134,
+          "ry_deg": 2.5950940980413852,
+          "rotation0": 0.2590442039824883,
+          "artifact": "pixelate",
+          "artifact_params": {
+            "block_deg": 8.39207415479941
+          },
+          "mode": "far",
+          "vel_deg": [
+            0.22982624947106636,
+            0.6154723446987321
+          ]
+        },
+        {
+          "kind": "polygon",
+          "center0": [
+            0.0,
+            0.0,
+            1.0
+          ],
+          "rx_deg": 12.397545280028991,
+          "ry_deg": 8.07518024349854,
+          "rotation0": 2.4729313676430835,
+          "artifact": "pixelate",
+          "artifact_params": {
+            "block_deg": 4.504280534758169
+          },
+          "mode": "near",
+          "vel_deg": [
+            0.28583596839812614,
+            0.9139294578685825
+          ]
+        }
+      ],
+      "mask_pixels_total": 35674
+    },
+    {
+      "chunk": 11,
+      "num_regions": 2,
+      "modes": [
+        "far",
+        "near"
+      ],
+      "counts_per_frame": [
+        2,
+        2,
+        2,
+        2,
+        2,
+        2
+      ],
+      "tracks": [
+        {
+          "kind": "ellipse",
+          "center0": [
+            -0.0004284595747865648,
+            -0.0004675219111398566,
+            0.9999997989228075
+          ],
+          "rx_deg": 13.10060281035789,
+          "ry_deg": 10.886816082656614,
+          "rotation0": 0.45440172615982555,
+          "artifact": "quantize",
+          "artifact_params": {
+            "levels": 7
+          },
+          "mode": "near",
+          "vel_deg": [
+            1.0252228876946299,
+            0.44461798900507044
+          ]
+        },
+        {
+          "kind": "polygon",
+          "center0": [
+            0.4559568061321893,
+            -0.8833961125130365,
+            0.10823446465238175
+          ],
+          "rx_deg": 6.352520190931367,
+          "ry_deg": 4.247665291141036,
+          "rotation0": 2.7393109731583505,
+          "artifact": "jpeg",
+          "artifact_params": {
+            "quality": 24
+          },
+          "mode": "far",
+          "vel_deg": [
+            -0.14487102132887972,
+            -0.8084324280378099
+          ]
+        }
+      ],
+      "mask_pixels_total": 2212
+    },
+    {
+      "chunk": 12,
+      "num_regions": 3,
+      "modes": [
+        "far",
+        "near"
+      ],
+      "counts_per_frame": [
+        3,
+        3,
+        3,
+        3,
+        3,
+        3
+      ],
+      "tracks": [
+        {
+          "kind": "ellipse",
+          "center0": [
+            -0.0006351732900211764,
+            0.0014025669206825242,
+            0.9999988146797598
+          ],
+          "rx_deg": 16.28462302751342,
+          "ry_deg": 11.380455200227651,
+          "rotation0": 0.0638870614888402,
+          "artifact": "blur",
+          "artifact_params": {
+            "angle_deg": 0.24421127124359954,
+            "length_deg": 5.972940158011907,
+            "steps": 5
+          },
+          "mode": "near",
+          "vel_deg": [
+            -0.15126822162738543,
+            0.27452571192352576
+          ]
+        },
+        {
+          "kind": "cap",
+          "center0": [
+            0.3288104581154308,
+            0.37845209386365647,
+            0.865250076731655
+          ],
+          "rx_deg": 4.265178566250112,
+          "ry_deg": 4.265178566250112,
+          "rotation0": 0.4708317569343838,
+          "artifact": "pixelate",
+          "artifact_params": {
+            "block_deg": 5.010527831771285
+          },
+          "mode": "far",
+          "vel_deg": [
+            -0.8694548643486701,
+            0.18934137277284852
+          ]
+        },
+        {
+          "kind": "polygon",
+          "center0": [
+            0.0,
+            0.0,
+            1.0
+          ],
+          "rx_deg": 9.530772066819313,
+          "ry_deg": 6.3488033940393525,
+          "rotation0": 2.2796910278132523,
+          "artifact": "pixelate",
+          "artifact_params": {
+            "block_deg": 6.869728022772288
+          },
+          "mode": "near",
+          "vel_deg": [
+            0.5531124850034064,
+            0.6189212831222776
+          ]
+        }
+      ],
+      "mask_pixels_total": 2610
+    },
+    {
+      "chunk": 13,
+      "num_regions": 3,
+      "modes": [
+        "far",
+        "near"
+      ],
+      "counts_per_frame": [
+        3,
+        3,
+        3,
+        3,
+        3,
+        3
+      ],
+      "tracks": [
+        {
+          "kind": "ellipse",
+          "center0": [
+            -0.008008895685345057,
+            -0.010455054849361822,
+            0.9999132709480348
+          ],
+          "rx_deg": 12.372346940470122,
+          "ry_deg": 9.091199220175131,
+          "rotation0": 0.14981080064573107,
+          "artifact": "pixelate",
+          "artifact_params": {
+            "block_deg": 7.657515684897618
+          },
+          "mode": "near",
+          "vel_deg": [
+            -0.5279440613987204,
+            0.5489032173155852
+          ]
+        },
+        {
+          "kind": "ellipse",
+          "center0": [
+            0.16868947111379393,
+            -0.9637047160687837,
+            0.20692289037739012
+          ],
+          "rx_deg": 6.87331453877218,
+          "ry_deg": 5.8658931371442975,
+          "rotation0": 0.2908129368735443,
+          "artifact": "pixelate",
+          "artifact_params": {
+            "block_deg": 8.885416898453538
+          },
+          "mode": "far",
+          "vel_deg": [
+            0.36644740030064077,
+            -1.0359617404671062
+          ]
+        },
+        {
+          "kind": "cap",
+          "center0": [
+            -0.32539070050706276,
+            -0.8168374974306888,
+            0.4763374799600517
+          ],
+          "rx_deg": 5.214833089611757,
+          "ry_deg": 5.214833089611757,
+          "rotation0": 0.8969818316046791,
+          "artifact": "quantize",
+          "artifact_params": {
+            "levels": 5
+          },
+          "mode": "far",
+          "vel_deg": [
+            0.17935144179263215,
+            1.0085628627711694
+          ]
+        }
+      ],
+      "mask_pixels_total": 5129
+    },
+    {
+      "chunk": 14,
+      "num_regions": 2,
+      "modes": [
+        "far",
+        "near"
+      ],
+      "counts_per_frame": [
+        2,
+        2,
+        2,
+        2,
+        2,
+        2
+      ],
+      "tracks": [
+        {
+          "kind": "cap",
+          "center0": [
+            0.04792168430995487,
+            -0.4731948531983845,
+            0.8796534221382059
+          ],
+          "rx_deg": 4.281853183126943,
+          "ry_deg": 4.281853183126943,
+          "rotation0": 0.1395549455445024,
+          "artifact": "pixelate",
+          "artifact_params": {
+            "block_deg": 5.067076956931626
+          },
+          "mode": "far",
+          "vel_deg": [
+            -0.25380959027833877,
+            0.9427149949841751
+          ]
+        },
+        {
+          "kind": "polygon",
+          "center0": [
+            -0.010461408928454508,
+            0.005278829193699376,
+            0.9999313440859705
+          ],
+          "rx_deg": 16.11293384976763,
+          "ry_deg": 13.512968378181776,
+          "rotation0": 1.7722005387131716,
+          "artifact": "pixelate",
+          "artifact_params": {
+            "block_deg": 4.604915229331294
+          },
+          "mode": "near",
+          "vel_deg": [
+            -0.5830263267353384,
+            0.2312434948823568
+          ]
+        }
+      ],
+      "mask_pixels_total": 1450
+    },
+    {
+      "chunk": 15,
+      "num_regions": 2,
+      "modes": [
+        "far",
+        "near"
+      ],
+      "counts_per_frame": [
+        2,
+        2,
+        2,
+        2,
+        2,
+        2
+      ],
+      "tracks": [
+        {
+          "kind": "polygon",
+          "center0": [
+            -0.007019859601984432,
+            -0.8401573311614217,
+            0.5422973174070528
+          ],
+          "rx_deg": 5.427272381928239,
+          "ry_deg": 4.303490338280953,
+          "rotation0": 0.33535085871070097,
+          "artifact": "pixelate",
+          "artifact_params": {
+            "block_deg": 7.707655432340184
+          },
+          "mode": "far",
+          "vel_deg": [
+            -0.6338724195243295,
+            -0.03683424532198103
+          ]
+        },
+        {
+          "kind": "ellipse",
+          "center0": [
+            -0.01744668410938583,
+            -0.012816606126158314,
+            0.9997656464497039
+          ],
+          "rx_deg": 10.647279756758957,
+          "ry_deg": 9.738209619048149,
+          "rotation0": 1.0298252449234664,
+          "artifact": "pixelate",
+          "artifact_params": {
+            "block_deg": 5.3108511294682295
+          },
+          "mode": "near",
+          "vel_deg": [
+            0.8718611499415984,
+            0.3341012240753604
+          ]
+        }
+      ],
+      "mask_pixels_total": 1707
+    }
+  ],
+  "checks": {
+    "multi_region_chunk_found": true,
+    "has_near_and_far": true,
+    "random_multi_region": true
+  }
+}

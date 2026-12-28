@@ -1,0 +1,37 @@
+{
+  "name": "mosaic-restore-smoke-180-sbs-eqr",
+  "description": "Synthetic uncensored 180\u00b0 SBS Equirectangular smoke dataset",
+  "format": "180-sbs-eqr",
+  "stereo": "sbs",
+  "projection": "equirectangular",
+  "fov_lon_deg": 180.0,
+  "fov_lat_deg": 180.0,
+  "width": 256,
+  "height": 128,
+  "fps": 8,
+  "license": "CC0 synthetic procedural content",
+  "samples": [
+    {
+      "id": "sample_00",
+      "frames": [
+        "sample_00/frame_000.png",
+        "sample_00/frame_001.png",
+        "sample_00/frame_002.png",
+        "sample_00/frame_003.png",
+        "sample_00/frame_004.png",
+        "sample_00/frame_005.png"
+      ]
+    },
+    {
+      "id": "sample_01",
+      "frames": [
+        "sample_01/frame_000.png",
+        "sample_01/frame_001.png",
+        "sample_01/frame_002.png",
+        "sample_01/frame_003.png",
+        "sample_01/frame_004.png",
+        "sample_01/frame_005.png"
+      ]
+    }
+  ]
+}
