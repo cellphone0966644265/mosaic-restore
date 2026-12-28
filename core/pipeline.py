@@ -1,0 +1,1060 @@
+"""Streaming spherical-first inference pipeline and video probe.
+
+Flow (all spatial operations are on the sphere):
+  ffmpeg decode -> chunk frames -> adapter splits eyes -> spherical directions
+  -> unified chunk model (mask + full-eye restoration) -> predicted masks mapped
+  to spherical regions -> spherical tangent ROI patches -> patch restorer ->
+  spherical reprojection + feather + color match -> spherical seam blending ->
+  adapter combines eyes -> ffmpeg encode (audio/metadata/color preserved).
+
+Video is streamed chunk-by-chunk through pipes; a full 6K/8K clip is never
+loaded into RAM.
+"""
+from __future__ import annotations
+
+import json
+import math
+import os
+from dataclasses import dataclass, field
+from fractions import Fraction
+from pathlib import Path
+import shutil
+import subprocess
+import time
+from typing import Any, Callable
+
+import numpy as np
+
+from adapters import AdapterError, default_adapter, get_adapter
+from .env import empty_cache, is_oom, select_device
+from .model import ModelConfig, UnifiedChunkModel
+from .spherical import (
+    SphericalRegion,
+    angles_from_dirs,
+    angular_distance,
+    extract_tangent_patch_torch,
+    normalize,
+    sample_erp_torch,
+    seam_weight_map,
+    smoothstep,
+    tangent_patch_directions,
+)
+
+
+class VideoFormatError(ValueError):
+    """Raised when video metadata/geometry does not match the adapter."""
+
+
+# ---------------------------------------------------------------------------
+# Config
+# ---------------------------------------------------------------------------
+@dataclass
+class InferConfig:
+    format: str = "180-sbs-eqr"
+    chunk_size: int = 4
+    tile_size: int = 128
+    mask_threshold: float = 0.5
+    margin_deg: float = 1.5
+    feather_deg: float = 2.0
+    color_match: bool = True
+    seam_keep: float = 0.25
+    precision: str = "fp32"
+    device: str = "auto"
+    checkpoint: str | None = None
+    codec: str = "libx264"
+    preset: str = "medium"
+    crf: int = 18
+    width: int | None = None
+    height: int | None = None
+    fps: float | None = None
+    min_region_pixels: int = 16
+    max_regions: int = 20
+    save_preview: str | None = None
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any] | None) -> "InferConfig":
+        data = dict(data or {})
+        known = {f for f in cls.__dataclass_fields__}
+        return cls(**{k: v for k, v in data.items() if k in known})
+
+
+# ---------------------------------------------------------------------------
+# ffprobe / metadata
+# ---------------------------------------------------------------------------
+def _parse_fps(value: str | int | float | None) -> float:
+    if value is None:
+        return 0.0
+    if isinstance(value, (int, float)):
+        return float(value)
+    s = str(value).strip()
+    if not s or s == "0/0":
+        return 0.0
+    if "/" in s:
+        try:
+            num, den = s.split("/", 1)
+            if float(den) == 0:
+                return 0.0
+            return float(num) / float(den)
+        except Exception:
+            return 0.0
+    try:
+        return float(s)
+    except Exception:
+        return 0.0
+
+
+def ffprobe_json(path: str | Path) -> dict[str, Any]:
+    if shutil.which("ffprobe") is None:
+        raise RuntimeError("ffprobe is not installed")
+    cmd = [
+        "ffprobe", "-v", "error", "-print_format", "json",
+        "-show_format", "-show_streams", str(path),
+    ]
+    res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    if res.returncode != 0:
+        raise RuntimeError(f"ffprobe failed for {path}: {res.stderr.strip()[:400]}")
+    return json.loads(res.stdout or "{}")
+
+
+def _tag_dict(*sources: dict[str, Any] | None) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for src in sources:
+        if not isinstance(src, dict):
+            continue
+        for k, v in src.items():
+            out[str(k).lower()] = str(v)
+    return out
+
+
+def probe_video(path: str | Path, adapter: Any | None = None, strict_format: bool = False) -> dict[str, Any]:
+    """Probe a video and validate declared spherical format metadata."""
+    path = Path(path)
+    if not path.is_file():
+        raise FileNotFoundError(f"input video not found: {path}")
+    raw = ffprobe_json(path)
+    streams = raw.get("streams", []) or []
+    fmt = raw.get("format", {}) or {}
+    vstream = next((s for s in streams if s.get("codec_type") == "video"), None)
+    astream = next((s for s in streams if s.get("codec_type") == "audio"), None)
+    if vstream is None:
+        raise VideoFormatError(f"no video stream in {path}")
+    width = int(vstream.get("width", 0))
+    height = int(vstream.get("height", 0))
+    fps = _parse_fps(vstream.get("avg_frame_rate")) or _parse_fps(vstream.get("r_frame_rate")) or 30.0
+    duration = float(fmt.get("duration") or vstream.get("duration") or 0.0) or 0.0
+    tags = _tag_dict(fmt.get("tags"), vstream.get("tags"))
+    nb_frames_raw = vstream.get("nb_frames")
+    total_frames = int(nb_frames_raw) if str(nb_frames_raw or "").isdigit() else None
+
+    # Build adapter metadata only from explicitly declared fields.
+    adapter_meta: dict[str, Any] = {}
+    for key in ("format", "stereo", "projection"):
+        if key in tags:
+            adapter_meta[key] = tags[key]
+    fov_map = {"fov_lon_deg": "fov_lon_deg", "fov_lon": "fov_lon_deg", "lon_fov_deg": "fov_lon_deg",
+               "fov_lat_deg": "fov_lat_deg", "fov_lat": "fov_lat_deg", "lat_fov_deg": "fov_lat_deg"}
+    for tag_key, meta_key in fov_map.items():
+        if tag_key in tags:
+            try:
+                adapter_meta[meta_key] = float(tags[tag_key])
+            except ValueError:
+                pass
+    if "width" not in adapter_meta:
+        adapter_meta["width"] = width
+        adapter_meta["height"] = height
+    if adapter is not None and adapter_meta:
+        declared_format = "format" in adapter_meta
+        errors = adapter.validate_metadata(adapter_meta)
+        # width/height validation is also reported; only treat geometry separately
+        fmt_errors = [e for e in errors if not e.startswith("invalid width/height")]
+        if fmt_errors and (declared_format or strict_format):
+            raise VideoFormatError(
+                f"video {path.name} does not match adapter {adapter.name}: {'; '.join(fmt_errors)}"
+            )
+        if fmt_errors:
+            adapter_meta["_validation_warnings"] = fmt_errors
+
+    info: dict[str, Any] = {
+        "path": str(path),
+        "width": width,
+        "height": height,
+        "fps": fps,
+        "duration": duration,
+        "total_frames": total_frames,
+        "video_codec": vstream.get("codec_name"),
+        "pix_fmt": vstream.get("pix_fmt"),
+        "bit_rate": fmt.get("bit_rate") or vstream.get("bit_rate"),
+        "color_space": vstream.get("color_space"),
+        "color_transfer": vstream.get("color_transfer"),
+        "color_primaries": vstream.get("color_primaries"),
+        "color_range": vstream.get("color_range"),
+        "audio": None
+        if astream is None
+        else {
+            "codec": astream.get("codec_name"),
+            "channels": astream.get("channels"),
+            "sample_rate": astream.get("sample_rate"),
+            "bit_rate": astream.get("bit_rate"),
+        },
+        "format": fmt.get("format_name"),
+        "tags": tags,
+        "adapter_meta": {k: v for k, v in adapter_meta.items() if not k.startswith("_")},
+    }
+    if adapter is not None:
+        info["declared_format_matches"] = not adapter.validate_metadata(adapter_meta)
+    return info
+
+
+# ---------------------------------------------------------------------------
+# Spherical region extraction (no flat 2-D mask painting)
+# ---------------------------------------------------------------------------
+def _components_with_wrap(mask: np.ndarray, wrap_lon: bool) -> tuple[np.ndarray, int]:
+    """Label connected components on the spherical carrier, merging the lon seam."""
+    try:
+        import cv2
+
+        n, labels = cv2.connectedComponents(mask.astype(np.uint8), connectivity=8)
+        labels = labels.astype(np.int32)
+    except Exception:
+        # fallback 4-neighbour BFS (still merges wrap below)
+        h, w = mask.shape
+        labels = np.zeros((h, w), dtype=np.int32)
+        cur = 0
+        for y in range(h):
+            for x in range(w):
+                if not mask[y, x] or labels[y, x]:
+                    continue
+                cur += 1
+                stack = [(y, x)]
+                labels[y, x] = cur
+                while stack:
+                    cy, cx = stack.pop()
+                    for dy, dx in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+                        ny, nx = cy + dy, cx + dx
+                        if 0 <= ny < h and 0 <= nx < w and mask[ny, nx] and not labels[ny, nx]:
+                            labels[ny, nx] = cur
+                            stack.append((ny, nx))
+        n = cur + 1
+    if not wrap_lon or labels.shape[1] < 2:
+        return labels, int(labels.max()) + 1
+    # Union-find over seam-touching labels.
+    max_label = int(labels.max())
+    parent = list(range(max_label + 1))
+
+    def find(a: int) -> int:
+        while parent[a] != a:
+            parent[a] = parent[parent[a]]
+            a = parent[a]
+        return a
+
+    def union(a: int, b: int) -> None:
+        ra, rb = find(a), find(b)
+        if ra != rb:
+            parent[rb] = ra
+
+    h, w = labels.shape
+    for y in range(h):
+        left, right = labels[y, 0], labels[y, w - 1]
+        if left > 0 and right > 0:
+            union(left, right)
+    remap = np.zeros_like(labels)
+    roots: dict[int, int] = {}
+    for lab in range(1, max_label + 1):
+        r = find(lab)
+        if r not in roots:
+            roots[r] = len(roots) + 1
+        remap[labels == lab] = roots[r]
+    return remap, len(roots) + 1
+
+
+def extract_regions_spherical(
+    coverage: np.ndarray,
+    dirs: np.ndarray,
+    adapter: Any,
+    *,
+    min_pixels: int = 16,
+    margin_deg: float = 1.5,
+    max_regions: int = 20,
+) -> list[SphericalRegion]:
+    """Convert a predicted ERP mask carrier into spherical cap descriptors.
+
+    The thresholded mask is intersected with the adapter's valid spherical
+    domain, connected components are computed, and each component becomes a
+    spherical cap whose centre is the normalised mean direction and whose
+    angular radius encloses the component plus a spherical margin.
+    """
+    valid = adapter.in_domain(dirs)
+    m = np.asarray(coverage, dtype=bool) & valid
+    if not m.any():
+        return []
+    labels, count = _components_with_wrap(m, adapter.wrap_lon)
+    regions: list[tuple[int, SphericalRegion]] = []
+    margin = math.radians(max(0.0, margin_deg))
+    for lab in range(1, count):
+        ys, xs = np.nonzero(labels == lab)
+        if len(ys) < min_pixels:
+            continue
+        pix_dirs = dirs[ys, xs].astype(np.float64)
+        center = normalize(pix_dirs.mean(axis=0))
+        ang = angular_distance(center[None, :], pix_dirs)
+        radius = float(np.percentile(ang, 98.0)) + margin
+        radius = float(np.clip(radius, math.radians(0.5), math.radians(85.0)))
+        regions.append((len(ys), SphericalRegion(center=center, rx=radius, ry=radius, kind="cap")))
+    regions.sort(key=lambda item: item[0], reverse=True)
+    return [r for _, r in regions[:max_regions]]
+
+
+# ---------------------------------------------------------------------------
+# Spherical patch refinement & compositing for one eye
+# ---------------------------------------------------------------------------
+def _sample_mask_torch(image: Any, dirs: np.ndarray, adapter: Any):
+    """Sample a 2-D mask [H,W] at directions (returns [n,m] float)."""
+    import torch
+    import torch.nn.functional as F
+
+    h, w = image.shape[-2], image.shape[-1]
+    grid_np, valid = adapter.normalized_coords(dirs)
+    grid = torch.as_tensor(grid_np.astype(np.float32), device=image.device).unsqueeze(0)
+    src = image.reshape(1, 1, h, w).float()
+    out = F.grid_sample(src, grid, mode="bilinear", padding_mode="border", align_corners=False)
+    return out.squeeze(0).squeeze(0), valid
+
+
+def refine_eye_with_patches(
+    x_eye: Any,
+    restored: Any,
+    mask_prob: Any,
+    dirs: np.ndarray,
+    adapter: Any,
+    model: UnifiedChunkModel,
+    cfg: InferConfig,
+    device: str,
+    use_amp: bool,
+) -> tuple[Any, dict[str, Any] | None]:
+    """Spherical ROI patch extraction/restoration/reprojection for one chunk.
+
+    x_eye, restored, mask_prob: torch [T,3,h,w], [T,3,h,w], [T,h,w] on device.
+    Returns (refined [T,3,h,w], preview dict or None).
+    """
+    import torch
+    import torch.nn.functional as F
+
+    t_count, _, h, w = x_eye.shape
+    valid_np = adapter.in_domain(dirs)
+    valid_t = torch.as_tensor(valid_np, dtype=torch.float32, device=device)
+    feather = math.radians(max(0.0, cfg.feather_deg))
+    preview: dict[str, Any] | None = None
+    patch_size = int(max(8, cfg.tile_size))
+
+    for t in range(t_count):
+        prob_t = mask_prob[t].detach().float()
+        cov = (prob_t > cfg.mask_threshold).cpu().numpy() & valid_np
+        regions = extract_regions_spherical(
+            cov, dirs, adapter,
+            min_pixels=max(1, cfg.min_region_pixels),
+            margin_deg=cfg.margin_deg,
+            max_regions=max(1, cfg.max_regions),
+        )
+        for region in regions:
+            p_dirs = tangent_patch_directions(
+                region.center, region.rx, region.ry, patch_size, region.rotation
+            )
+            patch, p_valid, _ = extract_tangent_patch_torch(
+                x_eye[t], adapter, region, patch_size, padding_mode="border"
+            )
+            sx_p, sy_p, front_p = region.patch_uv(p_dirs)
+            inside_p = (front_p & (sx_p * sx_p + sy_p * sy_p <= 1.0) & p_valid.cpu().numpy())
+            if inside_p.sum() < 4:
+                continue
+            mask_t = torch.as_tensor(inside_p, dtype=torch.float32, device=device).unsqueeze(0).unsqueeze(0)
+            valid_t_p = torch.as_tensor(np.asarray(p_valid.cpu().numpy(), dtype=bool), dtype=torch.float32, device=device).unsqueeze(0).unsqueeze(0)
+            patch_b = patch.unsqueeze(0).float()
+            with torch.no_grad():
+                ctx = torch.autocast(device_type="cuda", dtype=torch.bfloat16, enabled=use_amp and device == "cuda")
+                with ctx:
+                    restored_patch = model.restore_patch(patch_b, mask_t, valid_t_p)
+            restored_patch = restored_patch.float().clamp(0.0, 1.0)
+
+            # Reproject the tangent patch back onto the sphere via exact inverse mapping.
+            sx, sy, front = region.patch_uv(dirs)
+            rho = np.sqrt(sx * sx + sy * sy)
+            inside = front & (rho <= 1.0) & valid_np
+            if not inside.any():
+                continue
+            grid_np = np.stack([sx, sy], axis=-1).astype(np.float32)
+            grid = torch.as_tensor(grid_np, device=device).unsqueeze(0)
+            proj = F.grid_sample(
+                restored_patch, grid, mode="bilinear", padding_mode="border", align_corners=False
+            ).squeeze(0)  # [3,h,w]
+
+            # Color match on the sphere (statistics over valid spherical ROI pixels).
+            cur = restored[t].float()
+            if cfg.color_match:
+                m_t = torch.as_tensor(inside, device=device)
+                for c in range(3):
+                    p_vals = proj[c][m_t]
+                    t_vals = cur[c][m_t]
+                    if p_vals.numel() > 1:
+                        pm, ps = p_vals.mean(), p_vals.std(unbiased=False)
+                        tm, ts = t_vals.mean(), t_vals.std(unbiased=False)
+                        if float(ps) > 1e-4 and float(ts) > 1e-4:
+                            proj[c] = (proj[c] - pm) / ps * ts + tm
+            proj = proj.clamp(0.0, 1.0)
+
+            # Spherical feather: angular distance from the cap boundary.
+            edge_ang = (1.0 - np.clip(rho, 0.0, 1.0)) * min(region.rx, region.ry)
+            alpha_np = smoothstep(0.0, max(feather, 1e-5), edge_ang) * inside.astype(np.float64)
+            alpha = torch.as_tensor(alpha_np, dtype=torch.float32, device=device).unsqueeze(0)
+            merged_t = cur * (1.0 - alpha) + proj * alpha
+            restored[t] = merged_t.clamp(0.0, 1.0)
+
+            if preview is None or len(regions) > 0:
+                # Keep the last region of the last frame for visual inspection.
+                if t == t_count - 1:
+                    pv = (proj.detach().cpu().numpy().transpose(1, 2, 0) * 255.0).round().clip(0, 255).astype(np.uint8)
+                    preview = {
+                        "mask": (cov.astype(np.uint8) * 255),
+                        "spherical_patch": (restored_patch[0].detach().cpu().numpy().transpose(1, 2, 0) * 255.0).round().clip(0, 255).astype(np.uint8),
+                        "restored": pv,
+                        "region": region.to_dict(),
+                    }
+        if preview is not None and t == t_count - 1 and "frame" not in preview:
+            preview["frame"] = (restored[t].detach().cpu().numpy().transpose(1, 2, 0) * 255.0).round().clip(0, 255).astype(np.uint8)
+            preview["orig_frame"] = (x_eye[t].detach().cpu().numpy().transpose(1, 2, 0) * 255.0).round().clip(0, 255).astype(np.uint8)
+    return restored, preview
+
+
+def spherical_seam_blend(
+    restored: Any,
+    original: Any,
+    dirs: np.ndarray,
+    adapter: Any,
+    seam_keep: float,
+) -> Any:
+    """Feather restoration toward the original near spherical domain seams."""
+    import torch
+
+    valid = adapter.in_domain(dirs)
+    lon, lat = angles_from_dirs(dirs)
+    lat_edge = np.maximum(0.0, adapter.lat_span / 2.0 - np.abs(lat))
+    if adapter.wrap_lon:
+        lon_edge = np.maximum(0.0, np.pi - np.abs(lon))
+    else:
+        lon_edge = np.maximum(0.0, adapter.lon_span / 2.0 - np.abs(lon))
+    edge = np.minimum(lat_edge, lon_edge)
+    keep = float(np.clip(seam_keep, 0.0, 1.0)) * np.exp(-edge / 0.10)
+    keep = keep * valid.astype(np.float64)
+    a = torch.as_tensor(keep, dtype=restored.dtype, device=restored.device).unsqueeze(0).unsqueeze(0)
+    # Outside the spherical domain, never modify pixels.
+    v = torch.as_tensor(valid, dtype=restored.dtype, device=restored.device).unsqueeze(0).unsqueeze(0)
+    blended = restored * (1.0 - a) + original * a
+    return torch.where(v > 0.5, blended, original)
+
+
+# ---------------------------------------------------------------------------
+# Model loading / precision
+# ---------------------------------------------------------------------------
+def load_checkpoint_model(checkpoint: str | Path, device: str, fallback_cfg: dict[str, Any] | None = None) -> tuple[UnifiedChunkModel, dict[str, Any]]:
+    import torch
+
+    ckpt_path = Path(checkpoint)
+    if not ckpt_path.is_file():
+        raise FileNotFoundError(f"checkpoint not found: {ckpt_path}")
+    ckpt = torch.load(ckpt_path, map_location=device, weights_only=False)
+    if isinstance(ckpt, dict) and "model" in ckpt and "model_config" in ckpt:
+        model_cfg = ModelConfig.from_dict(ckpt["model_config"])
+        state = ckpt["model"]
+        meta = ckpt
+    elif isinstance(ckpt, dict) and "state_dict" in ckpt:
+        model_cfg = ModelConfig.from_dict((fallback_cfg or {}).get("model", {}))
+        state = ckpt["state_dict"]
+        meta = ckpt
+    else:
+        raise ValueError(f"unrecognized checkpoint format in {ckpt_path}")
+    model = UnifiedChunkModel(model_cfg)
+    model.load_state_dict(state, strict=True)
+    model.to(device).eval()
+    return model, meta
+
+
+def _is_gfx1103() -> bool:
+    """Best-effort detection for AMD gfx1103 (RDNA3 iGPU)."""
+    try:
+        import torch
+
+        if not torch.cuda.is_available():
+            return False
+        name = (torch.cuda.get_device_name(0) or "").lower()
+        if "gfx1103" in name:
+            return True
+        props = torch.cuda.get_device_properties(0)
+        arch = str(getattr(props, "gcnArchName", "") or "").lower()
+        return "gfx1103" in arch
+    except Exception:
+        return False
+
+
+def _resolve_precision(precision: str, device: str) -> tuple[str, bool]:
+    """Return (resolved_precision, use_amp)."""
+    p = (precision or "fp32").lower()
+    if device != "cuda":
+        return "fp32", False
+    gfx1103 = _is_gfx1103()
+    # default fp32 for stability (especially gfx1103)
+    if p in ("auto",):
+        return "fp32", False
+    if p in ("bf16", "bfloat16"):
+        return ("fp32", False) if gfx1103 else ("bf16", True)
+    if p in ("fp16", "float16"):
+        return "fp16", True
+    return "fp32", False
+
+
+# ---------------------------------------------------------------------------
+# ffmpeg streaming
+# ---------------------------------------------------------------------------
+class FFmpegChunkReader:
+    def __init__(self, path: str | Path, width: int, height: int, source_width: int | None = None, source_height: int | None = None):
+        self.width = int(width)
+        self.height = int(height)
+        self.frame_bytes = self.width * self.height * 3
+        cmd = ["ffmpeg", "-v", "error", "-nostdin", "-i", str(path), "-map", "0:v:0", "-an", "-sn", "-dn"]
+        if source_width and source_height and (source_width != self.width or source_height != self.height):
+            cmd += ["-vf", f"scale={self.width}:{self.height}:flags=bicubic"]
+        cmd += ["-fps_mode", "passthrough", "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1"]
+        self.cmd = cmd
+        self.proc: subprocess.Popen | None = None
+
+    def __enter__(self) -> "FFmpegChunkReader":
+        self.proc = subprocess.Popen(self.cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=self.frame_bytes * 2)
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.close(ignore_errors=exc_type is not None)
+
+    def _read_exact(self, n: int) -> bytes:
+        assert self.proc is not None and self.proc.stdout is not None
+        buf = bytearray()
+        while len(buf) < n:
+            chunk = self.proc.stdout.read(n - len(buf))
+            if not chunk:
+                break
+            buf.extend(chunk)
+        return bytes(buf)
+
+    def chunks(self, chunk_size: int):
+        chunk_size = max(1, int(chunk_size))
+        frames: list[np.ndarray] = []
+        while True:
+            raw = self._read_exact(self.frame_bytes)
+            if len(raw) == 0:
+                break
+            if len(raw) != self.frame_bytes:
+                raise RuntimeError(f"ffmpeg produced a truncated frame ({len(raw)}/{self.frame_bytes} bytes)")
+            frame = np.frombuffer(raw, dtype=np.uint8).reshape(self.height, self.width, 3).copy()
+            frames.append(frame)
+            if len(frames) >= chunk_size:
+                yield np.stack(frames, axis=0)
+                frames = []
+        if frames:
+            yield np.stack(frames, axis=0)
+
+    def close(self, ignore_errors: bool = False) -> None:
+        if self.proc is None:
+            return
+        try:
+            if self.proc.stdout:
+                self.proc.stdout.close()
+        except Exception:
+            pass
+        try:
+            _, err = self.proc.communicate(timeout=30)
+        except Exception:
+            self.proc.kill()
+            _, err = self.proc.communicate()
+        rc = self.proc.returncode
+        self.proc = None
+        if rc not in (0, None) and not ignore_errors:
+            msg = (err or b"").decode("utf-8", "replace").strip()
+            raise RuntimeError(f"ffmpeg decode failed (exit {rc}): {msg[:500]}")
+
+
+def _color_args(info: dict[str, Any]) -> list[str]:
+    args: list[str] = []
+    cs = info.get("color_space")
+    if cs and cs not in ("unknown", "reserved"):
+        allowed = {"bt709", "bt470bg", "smpte170m", "bt2020nc", "bt2020c", "smpte240m", "fcc"}
+        if cs in allowed:
+            args += ["-colorspace", cs]
+    prim = info.get("color_primaries")
+    if prim and prim not in ("unknown", "reserved"):
+        args += ["-color_primaries", prim]
+    trc = info.get("color_transfer")
+    if trc and trc not in ("unknown", "reserved"):
+        args += ["-color_trc", trc]
+    rng = info.get("color_range")
+    if rng in ("tv", "pc"):
+        args += ["-color_range", rng]
+    return args
+
+
+def _encoder_cmd(
+    output: str | Path,
+    source: str | Path,
+    width: int,
+    height: int,
+    fps: float,
+    codec: str,
+    preset: str,
+    crf: int,
+    info: dict[str, Any],
+) -> list[str]:
+    cmd = [
+        "ffmpeg", "-y", "-v", "error", "-nostdin",
+        "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{width}x{height}", "-r", f"{fps:.6f}", "-i", "pipe:0",
+    ]
+    has_audio = info.get("audio") is not None
+    if has_audio:
+        cmd += ["-i", str(source), "-map", "0:v:0", "-map", "1:a:0?"]
+    else:
+        cmd += ["-map", "0:v:0"]
+    # Input 0 is the rawvideo pipe; input 1 is the original clip carrying
+    # container metadata/chapters/stream metadata.
+    cmd += ["-map_metadata", "1", "-map_chapters", "1", "-map_metadata:s:v:0", "1:s:v:0"]
+    if has_audio:
+        cmd += ["-map_metadata:s:a:0", "1:s:a:0"]
+    cmd += ["-c:v", codec]
+    if codec in ("libx264", "libx265"):
+        cmd += ["-preset", preset, "-crf", str(crf)]
+    cmd += ["-pix_fmt", "yuv420p"] + _color_args(info)
+    if has_audio:
+        acodec = str((info.get("audio") or {}).get("codec") or "")
+        ext = Path(output).suffix.lower()
+        if (ext == ".mp4" and acodec in ("aac", "mp3", "alac")) or (ext == ".mkv" and acodec) or (ext == ".webm" and acodec in ("opus", "vorbis")):
+            cmd += ["-c:a", "copy"]
+        else:
+            cmd += ["-c:a", "aac", "-b:a", "192k"]
+    else:
+        cmd += ["-an"]
+    if Path(output).suffix.lower() in (".mp4", ".mov", ".m4v"):
+        cmd += ["-movflags", "+faststart+use_metadata_tags"]
+    cmd += [str(output)]
+    return cmd
+
+
+# ---------------------------------------------------------------------------
+# Main inference
+# ---------------------------------------------------------------------------
+def _process_chunk_eyes(
+    frames_u8: np.ndarray,
+    adapter: Any,
+    model: UnifiedChunkModel,
+    cfg: InferConfig,
+    device: str,
+    use_amp: bool,
+    patch_size: int,
+    want_preview: bool,
+    prev_eye_masks: list[Any] | None = None,
+) -> tuple[np.ndarray, dict[str, Any] | None, dict[str, Any], list[Any]]:
+    import torch
+    import torch.nn.functional as F
+    from .metrics import seam_error  # local import avoids cycles
+
+    t_count, full_h, full_w, _ = frames_u8.shape
+    frames = frames_u8.astype(np.float32) / 255.0
+    eyes = adapter.split_eyes(frames)
+    out_eyes: list[np.ndarray] = []
+    preview: dict[str, Any] | None = None
+    stats: dict[str, Any] = {"regions": 0, "patches": 0, "mask_pixels": 0}
+    local_cfg = InferConfig(**{**cfg.__dict__, "tile_size": patch_size})
+    next_prev_masks: list[Any] = []
+
+    for eye in eyes:
+        h, w = eye.shape[1], eye.shape[2]
+        dirs = adapter.directions(h, w)
+        valid_np = adapter.in_domain(dirs)
+        x = torch.from_numpy(np.ascontiguousarray(eye.transpose(0, 3, 1, 2))).to(device)  # [T,3,h,w]
+        v = torch.as_tensor(valid_np, dtype=torch.float32, device=device).view(1, 1, 1, h, w)
+        with torch.no_grad():
+            ctx = torch.autocast(device_type="cuda", dtype=torch.bfloat16, enabled=use_amp and device == "cuda")
+            with ctx:
+                out = model(x.unsqueeze(0), v, return_aux=False)
+            restored = out["restored"][0].float().clamp(0.0, 1.0)
+            mask_prob = torch.sigmoid(out["mask_logits"][0].float())[:, 0]  # [T,h,w]
+            del out
+            # Temporal carry-over: stabilize moving mosaic regions across chunks.
+            if prev_eye_masks is not None and len(prev_eye_masks) > len(next_prev_masks):
+                prev = prev_eye_masks[len(next_prev_masks)]
+                if prev is not None and prev.shape == mask_prob.shape[-2:]:
+                    # blend previous last-frame mask as prior for current first frame
+                    mask_prob = mask_prob.clone()
+                    mask_prob[0] = torch.maximum(mask_prob[0], prev.to(mask_prob.device) * 0.35)
+            if mask_prob.shape[0] > 1:
+                # simple temporal smoothing within chunk
+                smoothed = mask_prob.clone()
+                for ti in range(1, mask_prob.shape[0]):
+                    smoothed[ti] = torch.maximum(mask_prob[ti], smoothed[ti - 1] * 0.25)
+                for ti in range(mask_prob.shape[0] - 2, -1, -1):
+                    smoothed[ti] = torch.maximum(smoothed[ti], smoothed[ti + 1] * 0.25)
+                mask_prob = smoothed
+            next_prev_masks.append(mask_prob[-1].detach().clone())
+            refined, eye_preview = refine_eye_with_patches(
+                x, restored, mask_prob, dirs, adapter, model, local_cfg, device, use_amp
+            )
+            refined = spherical_seam_blend(refined, x, dirs, adapter, cfg.seam_keep)
+            # Seam error (for preview statistics)
+            seam_w = seam_weight_map(dirs, adapter)
+            sw_t = torch.as_tensor(seam_w, dtype=torch.float32, device=device).view(1, 1, 1, h, w)
+            stats["seam_error"] = float(seam_error(refined.unsqueeze(0), x.unsqueeze(0), sw_t))
+            stats["mask_pixels"] += int((mask_prob > cfg.mask_threshold).sum().item())
+            stats["regions"] += int(eye_preview is not None)
+        out_eye = refined.detach().cpu().numpy().transpose(0, 2, 3, 1)
+        out_eyes.append(out_eye)
+        if want_preview and eye_preview is not None:
+            pv = dict(eye_preview)
+            pv["restored_full"] = (np.clip(out_eye[-1], 0, 1) * 255.0).round().astype(np.uint8)
+            orig = (np.clip(eye[-1], 0, 1) * 255.0).round().astype(np.uint8)
+            diff = np.abs(pv["restored_full"].astype(np.float32) - orig.astype(np.float32))
+            sw = seam_weight_map(dirs, adapter)[..., None].astype(np.float32)
+            pv["seam_diff"] = np.clip(diff * sw * 4.0, 0, 255).astype(np.uint8)
+            pv["mask_full"] = (pv["mask"])
+            preview = pv
+    combined = adapter.combine_eyes(out_eyes)
+    out_u8 = np.clip(combined * 255.0 + 0.5, 0, 255).astype(np.uint8)
+    return out_u8, preview, stats, next_prev_masks
+
+
+def run_inference(
+    input_path: str | Path,
+    output_path: str | Path | None,
+    config: dict[str, Any] | InferConfig | None = None,
+    *,
+    dry_run: bool = False,
+    strict_format: bool = False,
+    progress_cb: Callable[[dict[str, Any]], None] | None = None,
+    cancel_event: Any | None = None,
+) -> dict[str, Any]:
+    """Run streaming spherical mosaic restoration on a video."""
+    import torch
+
+    cfg = config if isinstance(config, InferConfig) else InferConfig.from_dict(config or {})
+    adapter = get_adapter(cfg.format)
+    source = Path(input_path)
+    info = probe_video(source, adapter, strict_format=strict_format)
+
+    width = int(cfg.width or info["width"])
+    height = int(cfg.height or info["height"])
+    if width <= 0 or height <= 0:
+        raise VideoFormatError(f"invalid target resolution {width}x{height}")
+    if adapter.eye_count == 2 and width % 2 != 0:
+        width += 1
+    fps = float(cfg.fps or info["fps"] or 30.0)
+    adapter.validate_frame_shape((height, width, 3))
+
+    device = select_device(cfg.device)
+    if device == "cpu" and (cfg.device or "auto").lower() != "cpu":
+        # still allow CPU, but make the fallback explicit in the result
+        device_note = "ROCm GPU unavailable; using CPU fallback"
+    else:
+        device_note = "native device"
+    precision, use_amp = _resolve_precision(cfg.precision, device)
+
+    if not cfg.checkpoint:
+        raise ValueError("infer requires --checkpoint (or config infer.checkpoint)")
+    model, ckpt_meta = load_checkpoint_model(cfg.checkpoint, device, fallback_cfg=None)
+    model.eval()
+
+    total_frames = info.get("total_frames") or (int(round(info["duration"] * fps)) if info.get("duration") else None)
+    plan: dict[str, Any] = {
+        "input": str(source),
+        "output": str(output_path) if output_path else None,
+        "dry_run": bool(dry_run),
+        "source": info,
+        "target": {"width": width, "height": height, "fps": fps},
+        "adapter": adapter.to_public_dict(),
+        "device": device,
+        "device_note": device_note,
+        "precision": precision,
+        "chunk_size": int(max(1, cfg.chunk_size)),
+        "tile_size": int(max(8, cfg.tile_size)),
+        "mask_threshold": cfg.mask_threshold,
+        "checkpoint": str(cfg.checkpoint),
+        "checkpoint_epoch": ckpt_meta.get("epoch") if isinstance(ckpt_meta, dict) else None,
+        "audio": info.get("audio"),
+        "metadata_tags": info.get("tags"),
+        "estimated_chunks": None if not total_frames else int(math.ceil(total_frames / max(1, cfg.chunk_size))),
+        "codec": cfg.codec,
+    }
+    if dry_run:
+        if progress_cb:
+            progress_cb({"stage": "dry-run", "done": 0, "total": total_frames or 0, "fps": 0.0, "eta": 0.0, "plan": plan})
+        return plan
+
+    if output_path is None:
+        raise ValueError("output_path is required unless --dry-run is set")
+    output = Path(output_path)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    if output.resolve() == source.resolve():
+        raise ValueError("output path must differ from input path")
+
+    enc_cmd = _encoder_cmd(output, source, width, height, fps, cfg.codec, cfg.preset, cfg.crf, info)
+    enc = subprocess.Popen(enc_cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, bufsize=width * height * 3 * 2)
+    started = time.time()
+    frames_done = 0
+    chunks_done = 0
+    preview_last: dict[str, Any] | None = None
+    stats_last: dict[str, Any] = {}
+    oom_reductions: list[str] = []
+    prev_eye_masks: list[Any] | None = None
+    try:
+        with FFmpegChunkReader(source, width, height, info["width"], info["height"]) as reader:
+            for chunk in reader.chunks(max(1, cfg.chunk_size)):
+                # OOM-safe recursive processing: split temporal chunk, then reduce patch size.
+                chunk_size = max(1, cfg.chunk_size)
+                patch_size = int(max(8, cfg.tile_size))
+                pending = [(chunk, patch_size)]
+                outs: list[np.ndarray] = []
+                while pending:
+                    cur, ps = pending.pop(0)
+                    try:
+                        out_u8, pv, st, next_prev = _process_chunk_eyes(
+                            cur, adapter, model, cfg, device, use_amp, ps,
+                            want_preview=progress_cb is not None or bool(cfg.save_preview),
+                            prev_eye_masks=prev_eye_masks,
+                        )
+                        outs.append(out_u8)
+                        stats_last = st
+                        prev_eye_masks = next_prev
+                        if pv is not None:
+                            preview_last = pv
+                        if ps != int(max(8, cfg.tile_size)):
+                            oom_reductions.append(f"tile_size->{ps}")
+                    except Exception as exc:
+                        if not is_oom(exc):
+                            raise
+                        empty_cache()
+                        if len(cur) > 1:
+                            mid = len(cur) // 2
+                            oom_reductions.append(f"chunk {len(cur)}->{mid}+{len(cur) - mid}")
+                            pending = [(cur[:mid], ps), (cur[mid:], ps)] + pending
+                        elif ps > 16:
+                            new_ps = max(8, ps // 2)
+                            oom_reductions.append(f"tile_size {ps}->{new_ps}")
+                            pending = [(cur, new_ps)] + pending
+                        else:
+                            raise RuntimeError(
+                                "GPU out of memory even at chunk=1, tile=8. Close other GPU apps or use a smaller resolution."
+                            ) from exc
+                for out_u8 in outs:
+                    if enc.stdin is None:
+                        raise RuntimeError("encoder stdin closed unexpectedly")
+                    try:
+                        enc.stdin.write(out_u8.tobytes())
+                    except (BrokenPipeError, OSError) as exc:
+                        enc_err = b""
+                        try:
+                            if enc.stderr:
+                                enc_err = enc.stderr.read()
+                        except Exception:
+                            pass
+                        raise RuntimeError(
+                            f"ffmpeg encode failed early (exit {enc.poll()}): "
+                            f"{(enc_err or b'').decode('utf-8', 'replace').strip()[:600]}"
+                        ) from exc
+                    frames_done += out_u8.shape[0]
+                chunks_done += 1
+                elapsed = max(1e-6, time.time() - started)
+                rate = frames_done / elapsed
+                eta = (max(0, total_frames - frames_done) / rate) if (total_frames and rate > 0) else 0.0
+                if progress_cb:
+                    progress_cb(
+                        {
+                            "stage": "infer",
+                            "done": frames_done,
+                            "total": total_frames or 0,
+                            "fps": rate,
+                            "eta": eta,
+                            "elapsed": elapsed,
+                            "chunks": chunks_done,
+                            "preview": preview_last,
+                            "stats": stats_last,
+                            "oom_reductions": oom_reductions,
+                        }
+                    )
+                if cancel_event is not None and cancel_event.is_set():
+                    raise InterruptedError("inference cancelled by user")
+    except BaseException:
+        try:
+            if enc.stdin:
+                enc.stdin.close()
+        except Exception:
+            pass
+        enc.kill()
+        try:
+            enc.wait(timeout=10)
+        except Exception:
+            pass
+        empty_cache()
+        raise
+    finally:
+        if enc.stdin is not None:
+            try:
+                enc.stdin.close()
+            except Exception:
+                pass
+    try:
+        enc.wait(timeout=120)
+    except subprocess.TimeoutExpired:
+        enc.kill()
+        enc.wait(timeout=10)
+    enc_err = enc.stderr.read() if enc.stderr is not None else b""
+    if enc.returncode != 0:
+        msg = (enc_err or b"").decode("utf-8", "replace").strip()
+        raise RuntimeError(f"ffmpeg encode failed (exit {enc.returncode}): {msg[:600]}")
+    elapsed = time.time() - started
+    if preview_last and cfg.save_preview:
+        save_preview_images(preview_last, cfg.save_preview)
+
+    result = dict(plan)
+    result.update(
+        {
+            "frames_written": frames_done,
+            "chunks": chunks_done,
+            "elapsed": elapsed,
+            "fps_processed": frames_done / max(elapsed, 1e-6),
+            "oom_reductions": oom_reductions,
+            "stats": stats_last,
+            "output": str(output),
+        }
+    )
+    if progress_cb:
+        progress_cb(
+            {
+                "stage": "done",
+                "done": frames_done,
+                "total": total_frames or frames_done,
+                "fps": result["fps_processed"],
+                "eta": 0.0,
+                "elapsed": elapsed,
+                "chunks": chunks_done,
+                "preview": preview_last,
+                "stats": stats_last,
+                "oom_reductions": oom_reductions,
+            }
+        )
+    return result
+
+
+def save_preview_images(preview: dict[str, Any], out_prefix: str | Path) -> list[str]:
+    """Save 4-panel preview PNG(s): Mask | Spherical Patch | Restored | Seam Diff."""
+    from PIL import Image
+
+    prefix = Path(out_prefix)
+    prefix.parent.mkdir(parents=True, exist_ok=True)
+    saved: list[str] = []
+
+    def _to_rgb(arr: np.ndarray) -> Image.Image:
+        arr = np.asarray(arr)
+        if arr.ndim == 2:
+            arr = np.repeat(arr[..., None], 3, axis=2)
+        if arr.shape[2] == 1:
+            arr = np.repeat(arr, 3, axis=2)
+        return Image.fromarray(arr.astype(np.uint8), mode="RGB")
+
+    if "mask" in preview and "spherical_patch" in preview:
+        mask = _to_rgb(preview["mask"]).resize((256, 256))
+        patch_img = _to_rgb(preview["spherical_patch"]).resize((256, 256))
+        restored = _to_rgb(preview.get("restored_full", preview.get("restored"))).resize((256, 256))
+        seam = _to_rgb(preview.get("seam_diff", preview.get("restored"))).resize((256, 256))
+        canvas = Image.new("RGB", (256 * 4, 256), (0, 0, 0))
+        for i, im in enumerate((mask, patch_img, restored, seam)):
+            canvas.paste(im, (i * 256, 0))
+        p = prefix.with_name(prefix.name + "_panels.png")
+        canvas.save(p)
+        saved.append(str(p))
+        # Also save the raw tangent patch and full-frame restored/mask for tests.
+        p2 = prefix.with_name(prefix.name + "_patch.png")
+        _to_rgb(preview["spherical_patch"]).save(p2)
+        saved.append(str(p2))
+        p3 = prefix.with_name(prefix.name + "_mask.png")
+        _to_rgb(preview["mask"]).save(p3)
+        saved.append(str(p3))
+        p4 = prefix.with_name(prefix.name + "_seam_diff.png")
+        _to_rgb(preview.get("seam_diff", restored)).save(p4)
+        saved.append(str(p4))
+    return saved
+
+
+def bench_model(
+    width: int = 512,
+    height: int = 256,
+    chunk_size: int = 4,
+    precision: str = "auto",
+    checkpoint: str | None = None,
+    model_dict: dict[str, Any] | None = None,
+    warmup: int = 2,
+    iters: int = 5,
+) -> dict[str, Any]:
+    """Benchmark a chunk forward/backward pass on the selected device."""
+    import torch
+
+    device = select_device("auto")
+    adapter = default_adapter()
+    adapter.validate_frame_shape((height, width, 3))
+    eye_h, eye_w = adapter.validate_frame_shape((height, width, 3))
+    if checkpoint:
+        model, _ = load_checkpoint_model(checkpoint, device)
+    else:
+        model = UnifiedChunkModel(ModelConfig.from_dict(model_dict or {})).to(device)
+    model.train()
+    resolved, use_amp = _resolve_precision(precision, device)
+    x = torch.rand(1, chunk_size, 3, eye_h, eye_w, device=device) * 0.5
+    target = torch.rand(1, chunk_size, 3, eye_h, eye_w, device=device) * 0.5
+    mask = (torch.rand(1, chunk_size, 1, eye_h, eye_w, device=device) > 0.7).float()
+    opt = torch.optim.AdamW(model.parameters(), lr=1e-4)
+    from .losses import TotalLoss
+    loss_fn = TotalLoss()
+    times: list[float] = []
+    oom = False
+    for i in range(warmup + iters):
+        if device == "cuda":
+            torch.cuda.synchronize()
+        t0 = time.perf_counter()
+        try:
+            with torch.autocast(device_type="cuda", dtype=torch.bfloat16, enabled=use_amp and device == "cuda"):
+                out = model(x)
+                losses = loss_fn(out["restored"], target, out["mask_logits"], mask)
+            losses["total"].backward()
+            opt.step()
+            opt.zero_grad(set_to_none=True)
+        except Exception as exc:
+            if is_oom(exc):
+                oom = True
+                empty_cache()
+                break
+            raise
+        if device == "cuda":
+            torch.cuda.synchronize()
+        if i >= warmup:
+            times.append(time.perf_counter() - t0)
+    if device == "cuda":
+        free, total = torch.cuda.mem_get_info()
+    else:
+        free, total = 0, 0
+    result = {
+        "device": device,
+        "precision": resolved,
+        "width": width,
+        "height": height,
+        "chunk_size": chunk_size,
+        "parameters": model.parameter_count(),
+        "oom": oom,
+        "step_ms": (sum(times) / len(times) * 1000.0) if times else None,
+        "fps": (chunk_size / (sum(times) / len(times))) if times else None,
+        "vram_free_gb": round(free / 1e9, 2) if device == "cuda" else None,
+        "vram_total_gb": round(total / 1e9, 2) if device == "cuda" else None,
+        "note": "OOM occurred; reduce chunk/tile/resolution" if oom else "ok",
+    }
+    del model
+    empty_cache()
+    return result

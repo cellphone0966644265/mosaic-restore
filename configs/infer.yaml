@@ -1,0 +1,22 @@
+# Mosaic Restore — streaming spherical inference config
+infer:
+  format: 180-sbs-eqr       # adapter registry name (180-sbs-eqr, 360-mono-eqr, ...)
+  chunk_size: 4             # temporal chunk streamed through ffmpeg pipes
+  tile_size: 64             # tangent spherical ROI patch size (auto-reduced on OOM)
+  mask_threshold: 0.5
+  margin_deg: 1.5
+  feather_deg: 2.0
+  color_match: true
+  seam_keep: 0.25
+  precision: fp32          # mặc định fp32 (ổn định gfx1103)
+  device: auto
+  checkpoint: artifacts/smoke/checkpoints/best.pt
+  codec: libx264
+  preset: medium
+  crf: 18
+  # width: null             # null = keep source; SBS width must be even
+  # height: null
+  # fps: null
+  min_region_pixels: 16
+  max_regions: 20          # max mosaic regions to refine per frame
+  save_preview: null        # prefix path to save 4-panel preview PNGs

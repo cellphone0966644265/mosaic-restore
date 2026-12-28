@@ -1,0 +1,24 @@
+# Mosaic Restore — hardware-independent Python dependencies.
+#
+# Everything listed here works the same on any GPU/CPU environment and is installed
+# by every setup-ai-*.sh script via:  pip install -r requirements.txt
+#
+# The hardware-specific runtime (ROCm/CUDA driver + torch/torchvision build) is NOT
+# listed here.  It comes from the matching setup script shipped in the project root:
+#   * AMD ROCm / Debian 13 (gfx1103) : setup-ai-amd-debian13.sh
+#   * NVIDIA Tesla T4 / Google Colab : setup-ai-gpu-t4-google-colab.sh
+# After downloading the project, run the script that matches your hardware: it installs
+# the GPU runtime + PyTorch, then installs the app and this requirements.txt file.
+# A new hardware target only needs a new setup-ai-<hardware>.sh at the project root that
+# installs its GPU runtime + PyTorch and then calls scripts/install_app.sh.
+
+numpy>=2.0,<3
+pillow>=10.0
+opencv-python-headless>=4.9
+av>=12.0,<20
+safetensors>=0.4
+PyYAML>=6.0
+tqdm>=4.66
+
+# Verification / test tooling (pytest -q tests)
+pytest>=8.0

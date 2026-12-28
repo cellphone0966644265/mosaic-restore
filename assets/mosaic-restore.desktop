@@ -1,0 +1,15 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=Mosaic Restore
+GenericName=Spherical Video Restoration Studio
+Comment=Spherical-first mosaic restoration for VR180/360 equirectangular video
+Exec=/usr/local/bin/mosaic-restore
+TryExec=/usr/local/bin/mosaic-restore
+Icon=io.github.mosaicrestore.MosaicRestore
+Path=/opt/mosaic-restore
+Terminal=false
+StartupNotify=true
+StartupWMClass=Mosaicrestore
+Categories=AudioVideo;Video;
+Keywords=mosaic;restore;restoration;video;spherical;vr180;360;rocm;cuda;

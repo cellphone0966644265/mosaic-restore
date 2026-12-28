@@ -1,0 +1,44 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.mosaicrestore.MosaicRestore.desktop</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT</project_license>
+  <name>Mosaic Restore</name>
+  <summary>Spherical-first mosaic restoration for VR180/360 equirectangular video</summary>
+  <developer id="io.github.mosaicrestore">
+    <name>Mosaic Restore</name>
+  </developer>
+  <description>
+    <p>
+      Mosaic Restore is a spherical-first restoration studio for VR180/360 equirectangular video.
+      It detects mosaic regions on the sphere, restores spherical tangent ROI patches with a unified
+      multi-task chunk model, and streams video through ffmpeg pipes without loading a whole clip
+      into memory.
+    </p>
+    <p>Key features:</p>
+    <ul>
+      <li>Spherical mask detection, ROI extraction and seam blending on S²</li>
+      <li>Train and inference studio with GPU status, progress, ETA and preview panels</li>
+      <li>Streaming inference preserving audio, metadata and colour tags</li>
+      <li>Native AMD ROCm (gfx1103) and NVIDIA CUDA acceleration</li>
+    </ul>
+  </description>
+  <pkgname>mosaic-restore</pkgname>
+  <launchable type="desktop-id">io.github.mosaicrestore.MosaicRestore.desktop</launchable>
+  <provides>
+    <binary>mosaic-restore</binary>
+    <binary>mosaic-restore-cli</binary>
+  </provides>
+  <categories>
+    <category>AudioVideo</category>
+    <category>Video</category>
+  </categories>
+  <releases>
+    <release version="1.0.0" date="2026-12-28">
+      <description>
+        <p>Initial release with spherical restoration, training, inference and projection inspector.</p>
+      </description>
+    </release>
+  </releases>
+  <content_rating type="oars-1.1"/>
+</component>

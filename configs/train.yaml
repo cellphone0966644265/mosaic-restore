@@ -1,0 +1,54 @@
+# Mosaic Restore — automatic training config (180° SBS Equirectangular default)
+adapter: 180-sbs-eqr
+seed: 42
+
+data:
+  root: artifacts/smoke/dataset
+  chunk_size: 4
+  batch_size: 1
+  validate: true
+  val_chunks: 1
+  max_width: 512           # downscale for training (4K/8K VR); 512 mặc định an toàn; 0/null = full res
+
+model:
+  mode: fast_restorer        # fast_restorer (gfx1103 default) | hq_inpaint
+  base_channels: null        # null -> 24 (fast) / 40 (hq)
+  temporal: true
+  max_freq: 32
+  mask_channels: 2
+  patch_channels: null
+
+generator:
+  min_regions: 1             # each chunk samples min_regions..max_regions per eye
+  max_regions: 20            # e.g. [10, 20] for dense near/far mosaic frames
+  zero_prob: 0.10
+  margin_deg: 1.5
+  feather_deg: 1.0
+  block_deg_range: [4.5, 9.0]
+  near_far_near_prob: 0.5
+  near_far_pair_prob: 0.5      # when >=2 regions: chance to force one near + one far
+  motion_deg_per_frame: [0.15, 1.2]
+  region_radius_near_deg: [9.0, 20.0]
+  region_radius_far_deg: [3.5, 8.0]
+
+loss:
+  charbonnier: 1.0
+  edge: 0.25
+  perceptual: 0.15
+  temporal: 0.15
+  mask: 0.5
+
+train:
+  epochs: 1
+  steps_per_epoch: 0          # 0 / all = train qua toàn bộ chunk mỗi epoch; đặt số nhỏ (vd 2) khi thiếu thời gian
+  lr: 0.0002
+  weight_decay: 0.0001
+  grad_clip: 1.0
+  precision: fp32           # mặc định fp32 (ổn định gfx1103)
+  device: auto               # auto -> ROCm CUDA (HIP) if available
+  checkpoint_dir: artifacts/smoke/checkpoints
+  checkpoint_every: 1
+  val_every: 1
+  resume: null               # path or "auto" (uses checkpoint_dir/last.pt)
+  max_steps: null
+  log_file: artifacts/logs/train.log
