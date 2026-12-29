@@ -359,25 +359,11 @@ def load_checkpoint(path: str | Path, model: UnifiedChunkModel, optimizer: Any =
 
 
 def _archive_resume_files(ckpt_dir: Path, names: tuple[str, ...]) -> Path | None:
-    """Move old/incompatible checkpoint files into a backup_* subdirectory.
+    """Keep only last/best in checkpoint dir (no backup_* folders).
 
-    Called only when auto-resume cannot load last.pt (e.g. the user switched
-    fast_restorer <-> hq_inpaint) so a fresh run cannot silently overwrite or
-    leave behind stale weights of the other architecture.
+    User preference: training should update last.pt/best.pt in place.
     """
-    files = [ckpt_dir / name for name in names if (ckpt_dir / name).is_file()]
-    if not files:
-        return None
-    stamp = time.strftime("%Y%m%d-%H%M%S")
-    dest = ckpt_dir / f"backup_{stamp}"
-    suffix = 2
-    while dest.exists():
-        dest = ckpt_dir / f"backup_{stamp}_{suffix}"
-        suffix += 1
-    dest.mkdir(parents=True)
-    for src in files:
-        src.replace(dest / src.name)
-    return dest
+    return None
 
 
 @dataclass
