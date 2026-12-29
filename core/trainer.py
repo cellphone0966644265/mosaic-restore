@@ -560,6 +560,47 @@ class Trainer:
             batch = batch.astype(np.float32)
         return batch
 
+    def _focus_crop(self, x, y, mask, sw, pad_ratio=0.35, min_pad=12):
+        """Crop ROI around mask union (variable size). No full-frame tensor through model."""
+        import torch
+        b, t, _, h, w = mask.shape
+        union = (mask > 0.5).any(dim=1).any(dim=1)[0]  # [H,W]
+        ys, xs = torch.where(union)
+        if len(xs) == 0:
+            # fallback small center crop to avoid full-frame cost
+            ch, cw = min(h, 128), min(w, 128)
+            y0 = (h-ch)//2; x0=(w-cw)//2
+            return x[..., y0:y0+ch, x0:x0+cw], y[..., y0:y0+ch, x0:x0+cw], mask[..., y0:y0+ch, x0:x0+cw], sw[..., y0:y0+ch, x0:x0+cw]
+        x0i, x1i = int(xs.min().item()), int(xs.max().item())+1
+        y0i, y1i = int(ys.min().item()), int(ys.max().item())+1
+        bw, bh = x1i-x0i, y1i-y0i
+        mx = max(min_pad, int(bw*pad_ratio))
+        my = max(min_pad, int(bh*pad_ratio))
+        x0i = max(0, x0i-mx); y0i=max(0, y0i-my)
+        x1i = min(w, x1i+mx); y1i=min(h, y1i+my)
+        # pad to multiple of 8
+        def p8(v, maxv, start):
+            nv = ((v+7)//8)*8
+            end = min(maxv, start+nv)
+            start = max(0, end-nv)
+            return start, end
+        x0i,x1i = p8(x1i-x0i, w, x0i)
+        y0i,y1i = p8(y1i-y0i, h, y0i)
+        x = x[..., y0i:y1i, x0i:x1i]
+        y = y[..., y0i:y1i, x0i:x1i]
+        mask = mask[..., y0i:y1i, x0i:x1i]
+        sw = sw[..., y0i:y1i, x0i:x1i]
+        # focus: outside mask+context -> black (keep in-place coords conceptually; tensor is ROI)
+        focus = (mask > 0.1).float()
+        # dilate focus for context
+        k = max(3, min(31, (max(y1i-y0i, x1i-x0i)//20)*2+1))
+        kernel = torch.ones(1,1,k,k, device=x.device, dtype=x.dtype)
+        focus_ctx = torch.clamp(torch.nn.functional.conv2d(focus.reshape(-1,1,y1i-y0i,x1i-x0i), kernel, padding=k//2), 0, 1).reshape(b*t,1,y1i-y0i,x1i-x0i)
+        x_flat = x.reshape(b*t,3,y1i-y0i,x1i-x0i)
+        x_flat = x_flat * focus_ctx  # black outside
+        x = x_flat.reshape(b,t,3,y1i-y0i,x1i-x0i)
+        return x, y, mask, sw
+
     def _prep_batch(self, frames_clean: np.ndarray, generator: SphericalSyntheticMosaicGenerator):
         import torch
 
@@ -579,6 +620,7 @@ class Trainer:
             mask = pseudo
             b, t, _, h, w = x.shape
             sw = self._seam_tensor(h, w)
+            x, y, mask, sw = self._focus_crop(x, y, mask, sw)
             return x, y, mask, sw, {"corrupted": frames_clean, "target": frames_clean, "mask": mask.detach().cpu().numpy(), "meta": {"pseudo": True}}
         synth = synthesize_chunk_batch(frames_clean, self.adapter, generator)
         x = torch.from_numpy(np.ascontiguousarray(synth["corrupted"].transpose(0, 1, 4, 2, 3))).to(self.device)
@@ -586,6 +628,8 @@ class Trainer:
         mask = torch.from_numpy(synth["mask"]).unsqueeze(2).to(self.device)
         b, t, _, h, w = x.shape
         sw = self._seam_tensor(h, w)
+        # ROI focus crop (variable size) to avoid full-frame tensor.
+        x, y, mask, sw = self._focus_crop(x, y, mask, sw)
         return x, y, mask, sw, synth
 
     def _autocast(self):

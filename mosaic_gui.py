@@ -1193,9 +1193,9 @@ class MosaicRestoreGUI:
         self.w_var = tk.StringVar(value="")
         self.h_var = tk.StringVar(value="")
         self.fps_var = tk.StringVar(value="")
-        self.chunk_var = tk.StringVar(value="4")
-        self.tile_var = tk.StringVar(value="64")
-        self.thr_var = tk.StringVar(value="0.5")
+        self.chunk_var = tk.StringVar(value="2")
+        self.tile_var = tk.StringVar(value="32")
+        self.thr_var = tk.StringVar(value="0.35")
         self.infer_regions_var = tk.StringVar(value="20")
         self.codec_var = tk.StringVar(value="libx264")
         self.crf_var = tk.StringVar(value="18")
@@ -1273,6 +1273,12 @@ class MosaicRestoreGUI:
         prev_outer.grid(row=0, column=0, sticky="nsew")
         head, _ = section_header(prev_inner, "Live Spherical Preview", right="Mask / Patch / Restored / Seam", bg=SURFACE)
         head.pack(fill="x")
+        ctrl = tk.Frame(prev_inner, bg=SURFACE)
+        ctrl.pack(fill="x", pady=(S(4),0))
+        self.show_preview_var = tk.BooleanVar(value=True)
+        CheckBox(ctrl, "Show live preview", self.show_preview_var, command=self._toggle_preview, bg=SURFACE).pack(side="left")
+        self.infer_regions_info_var = tk.StringVar(value="Mosaic regions: -")
+        tk.Label(ctrl, textvariable=self.infer_regions_info_var, bg=SURFACE, fg=FG_SOFT, font=F_SMALL, anchor="w").pack(side="left", padx=(S(10),0))
         self.preview = PreviewStrip(prev_inner)
         self.preview.pack(fill="both", expand=True, pady=(S(8), 0))
 
@@ -1808,8 +1814,8 @@ class MosaicRestoreGUI:
             raise ValueError("Max regions must be a positive integer")
         cfg: dict[str, Any] = {
             "format": self.fmt_var.get().strip() or "180-sbs-eqr",
-            "chunk_size": int(self.chunk_var.get().strip() or 4),
-            "tile_size": int(self.tile_var.get().strip() or 64),
+            "chunk_size": int(self.chunk_var.get().strip() or 2),
+            "tile_size": int(self.tile_var.get().strip() or 32),
             "mask_threshold": float(self.thr_var.get().strip() or 0.5),
             "precision": self.prec_var.get().strip() or "auto",
             "device": "auto",
@@ -2222,12 +2228,19 @@ class MosaicRestoreGUI:
             self.infer_chips["chunks"].set(f"{chunks}{suffix}")
             if p.get("preview"):
                 self._last_infer_preview = p["preview"]
-                self.preview.update_preview(p["preview"])
+                if not hasattr(self, "show_preview_var") or self.show_preview_var.get():
+                    self.preview.update_preview(p["preview"])
+            msg = str(p.get("message") or "")
+            if msg and hasattr(self, "infer_regions_info_var"):
+                if "per_eye=" in msg:
+                    self.infer_regions_info_var.set("Mosaic regions " + msg[msg.find("per_eye="):])
+                else:
+                    self.infer_regions_info_var.set("Mosaic regions " + msg)
             if not finished and chunks:
-                self._set_log2(
-                    "infer",
-                    f"Chunk {chunks} · {done}/{total or '?'} frames · {fps:.2f} fps · elapsed {self._fmt_time(elapsed)}{suffix}",
-                )
+                line = f"Chunk {chunks} · {done}/{total or '?'} frames · {fps:.2f} fps · elapsed {self._fmt_time(elapsed)}{suffix}"
+                if msg:
+                    line += " | " + msg
+                self._set_log2("infer", line)
         else:
             if stage == "extract":
                 done = int(p.get("done") or 0)
@@ -2380,6 +2393,16 @@ class MosaicRestoreGUI:
                 messagebox.showerror("Mosaic Restore", msg, parent=self.master)
             except Exception:
                 pass
+
+    def _toggle_preview(self) -> None:
+        if not hasattr(self, 'preview'):
+            return
+        if getattr(self, 'show_preview_var', None) and self.show_preview_var.get():
+            if not self.preview.winfo_ismapped():
+                self.preview.pack(fill="both", expand=True, pady=(S(8), 0))
+        else:
+            if self.preview.winfo_ismapped():
+                self.preview.pack_forget()
 
     def _refresh_vram(self) -> None:
         # Immediate live-hardware refresh after a job finishes/errors; the

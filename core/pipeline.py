@@ -309,15 +309,7 @@ def extract_regions_spherical(
 # ---------------------------------------------------------------------------
 def _safe_grid_sample(src, grid, **kwargs):
     import torch.nn.functional as F
-    try:
-        return F.grid_sample(src, grid, **kwargs)
-    except RuntimeError as e:
-        msg = str(e).lower()
-        if "no kernel image" in msg or "hiperrornobinaryforgpu" in msg or "no binary for gpu" in msg:
-            dev = src.device
-            out = F.grid_sample(src.float().cpu(), grid.float().cpu(), **kwargs)
-            return out.to(dev)
-        raise
+    return F.grid_sample(src, grid, **kwargs)
 
 
 def _sample_mask_torch(image: Any, dirs: np.ndarray, adapter: Any):
@@ -812,16 +804,30 @@ def _process_chunk_eyes(
             m_np = (mask_full[ti].detach().cpu().numpy() >= cfg.mask_threshold).astype(np.uint8)
             regs = extract_regions_spherical(m_np, dirs_full, adapter, min_pixels=cfg.min_region_pixels, margin_deg=cfg.margin_deg, max_regions=max(1, cfg.max_regions))
             frame_region_counts.append(len(regs))
+        eye_idx = len(next_prev_masks) - 1
         stats.setdefault("frame_region_counts", []).extend(frame_region_counts)
+        stats.setdefault("eye_region_counts", []).append({"eye": eye_idx, "per_frame": frame_region_counts})
 
         boxes = _component_boxes(mask_union.astype(np.uint8), margin_ratio=0.35, margin_min=12, max_boxes=max(1, cfg.max_regions))
         out_eye = orig_eye.copy()
+        if want_preview:
+            preview = {
+                "input": (np.clip(orig_eye[-1],0,1)*255).astype(np.uint8),
+                "restored_full": (np.clip(out_eye[-1],0,1)*255).astype(np.uint8),
+                "mask_full": (np.clip(mask_full[-1].detach().cpu().numpy(),0,1)*255).astype(np.uint8),
+                "mask": (np.clip(mask_full[-1].detach().cpu().numpy(),0,1)*255).astype(np.uint8),
+                "orig_frame": (np.clip(orig_eye[-1],0,1)*255).astype(np.uint8),
+                "frame": (np.clip(out_eye[-1],0,1)*255).astype(np.uint8),
+                "no_detection": len(boxes) == 0,
+            }
         if not boxes:
+            print(f"[infer] eye={eye_idx} mosaic_regions/frame={frame_region_counts} (no ROI)", flush=True)
             out_eyes.append(out_eye)
             continue
 
         # 2) Group nearby regions into variable-size clusters (keep layout). Far-apart clusters stay separate.
         boxes = _merge_nearby_boxes(boxes, gap=max(16, min(h,w)//40))
+        print(f"[infer] eye={eye_idx} mosaic_regions/frame={frame_region_counts} clusters={len(boxes)}", flush=True)
         # 3) Process each cluster bbox once (variable size, no fixed tile). One pass per cluster.
         stats["mask_pixels"] += int(mask_union.sum())
         stats["regions"] += int(max(frame_region_counts) if frame_region_counts else 0)
@@ -856,6 +862,15 @@ def _process_chunk_eyes(
             stats["patches"] += 1
             del roi_t, roi_in, restored_roi, mask_roi, comp, base
         stats["atlas"] = {"boxes": len(boxes)}
+        if want_preview:
+            preview = {
+                "input": (np.clip(orig_eye[-1],0,1)*255).astype(np.uint8),
+                "restored_full": (np.clip(out_eye[-1],0,1)*255).astype(np.uint8),
+                "mask_full": (np.clip(mask_full[-1].detach().cpu().numpy(),0,1)*255).astype(np.uint8),
+                "mask": (np.clip(mask_full[-1].detach().cpu().numpy(),0,1)*255).astype(np.uint8),
+                "orig_frame": (np.clip(orig_eye[-1],0,1)*255).astype(np.uint8),
+                "frame": (np.clip(out_eye[-1],0,1)*255).astype(np.uint8),
+            }
         if want_preview:
             preview = {
                 "input": (np.clip(orig_eye[-1],0,1)*255).astype(np.uint8),
@@ -1026,10 +1041,18 @@ def run_inference(
                             "oom_reductions": oom_reductions,
                         }
                     fr = (stats_last or {}).get("frame_region_counts") or []
+                    eyes = (stats_last or {}).get("eye_region_counts") or []
                     if fr:
                         tail = fr[-min(len(fr), 16):]
                         ev["frame_region_counts"] = tail
-                        ev["message"] = f"regions/frame(last)={tail[-1]} max={max(fr)} counts={tail}"
+                        msg = f"regions/frame(last)={tail[-1]} max={max(fr)} counts={tail}"
+                        if eyes:
+                            parts = []
+                            for e in eyes:
+                                pf = e.get('per_frame') or []
+                                parts.append(f"eye{e.get('eye')}:{pf[-8:]}")
+                            msg += " per_eye=" + " | ".join(parts)
+                        ev["message"] = msg
                     progress_cb(ev)
                 if cancel_event is not None and cancel_event.is_set():
                     raise InterruptedError("inference cancelled by user")
