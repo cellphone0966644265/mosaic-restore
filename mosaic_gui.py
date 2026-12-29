@@ -1385,6 +1385,11 @@ class MosaicRestoreGUI:
             lambda f: PrefixedEntry(f, "K", self.train_lookahead_var, bg=SURFACE, width=3),
         ); r += 1
         self._fields2(
+            inner, r, "Source / Mask only",
+            lambda f: self._combo(f, self.train_source_type_var, ["clean", "censored"]),
+            lambda f: tk.Checkbutton(f, text="Mask only", variable=self.train_mask_only_var, bg=SURFACE, fg=TEXT, selectcolor=BG, activebackground=SURFACE, activeforeground=TEXT),
+        ); r += 1
+        self._fields2(
             inner, r, "Mosaic regions",
             lambda f: PrefixedEntry(f, "MIN", self.train_min_regions_var, bg=SURFACE, width=3),
             lambda f: PrefixedEntry(f, "MAX", self.train_max_regions_var, bg=SURFACE, width=3),
