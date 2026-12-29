@@ -197,6 +197,7 @@ chmod 0777 "$APP_DEST/artifacts" "$APP_DEST/artifacts/logs" \
             "$APP_DEST/artifacts/smoke" "$APP_DEST/artifacts/smoke/datasets" \
             "$APP_DEST/artifacts/smoke/checkpoints" "$APP_DEST/artifacts/smoke/ram_datasets" \
             "$APP_DEST/artifacts/smoke/work_train" "$APP_DEST/artifacts/smoke/work_infer"
+chmod -R a+rwX "$APP_DEST/artifacts"
 
 # ---------------------------------------------------------------------------
 # 2. Hardware-independent Python requirements.
