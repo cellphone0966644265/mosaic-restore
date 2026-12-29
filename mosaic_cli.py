@@ -399,14 +399,31 @@ def cmd_infer(args: argparse.Namespace) -> int:
     if output is None and not args.dry_run:
         print("ERROR: output video path is required (or use --dry-run)", file=sys.stderr)
         return 2
-    result = run_inference(
-        args.input,
-        output,
-        cfg,
-        dry_run=args.dry_run,
-        strict_format=args.strict_format,
-        progress_cb=_infer_progress_printer(),
-    )
+    try:
+        result = run_inference(
+            args.input,
+            output,
+            cfg,
+            dry_run=args.dry_run,
+            strict_format=args.strict_format,
+            progress_cb=_infer_progress_printer(),
+        )
+    except Exception as exc:
+        msg = str(exc).lower()
+        if (cfg.get("device") != "cpu") and ("no kernel image" in msg or "hiperrornobinaryforgpu" in msg or "no binary for gpu" in msg):
+            print("WARN: CUDA/HIP kernel không tương thích GPU này, fallback sang CPU (chậm hơn nhưng cùng chất lượng)...", file=sys.stderr, flush=True)
+            cfg2 = dict(cfg)
+            cfg2["device"] = "cpu"
+            result = run_inference(
+                args.input,
+                output,
+                cfg2,
+                dry_run=args.dry_run,
+                strict_format=args.strict_format,
+                progress_cb=_infer_progress_printer(),
+            )
+        else:
+            raise
     print(file=sys.stderr)
     _print_json(result)
     return 0

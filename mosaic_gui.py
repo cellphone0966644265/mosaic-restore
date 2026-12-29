@@ -1939,12 +1939,23 @@ class MosaicRestoreGUI:
 
         def target() -> dict[str, Any]:
             from core.pipeline import run_inference
-
-            return run_inference(
-                input_path, output_path, cfg, strict_format=strict,
-                progress_cb=lambda p: self.queue.put(("progress", ("infer", p))),
-                cancel_event=self.cancel_event,
-            )
+            try:
+                return run_inference(
+                    input_path, output_path, cfg, strict_format=strict,
+                    progress_cb=lambda p: self.queue.put(("progress", ("infer", p))),
+                    cancel_event=self.cancel_event,
+                )
+            except Exception as exc:
+                msg = str(exc).lower()
+                if (cfg.get("device") != "cpu") and ("no kernel image" in msg or "hiperrornobinaryforgpu" in msg or "no binary for gpu" in msg or "out of memory" in msg):
+                    self.queue.put(("progress", ("infer", {"stage": "log", "line": "WARN: GPU lỗi/không tương thích, fallback CPU (chậm hơn, giữ chất lượng)..."})))
+                    cfg2 = dict(cfg); cfg2["device"] = "cpu"
+                    return run_inference(
+                        input_path, output_path, cfg2, strict_format=strict,
+                        progress_cb=lambda p: self.queue.put(("progress", ("infer", p))),
+                        cancel_event=self.cancel_event,
+                    )
+                raise
 
         self._write_log(f"infer start: {Path(input_path).name} → {Path(output_path).name} format={cfg['format']} precision={cfg['precision']}")
         self._launch_worker("infer", target)
@@ -1966,11 +1977,21 @@ class MosaicRestoreGUI:
 
         def target() -> dict[str, Any]:
             from core.pipeline import run_inference
-
-            return run_inference(
-                input_path, None, cfg, dry_run=True, strict_format=strict,
-                progress_cb=lambda p: self.queue.put(("progress", ("infer", p))),
-            )
+            try:
+                return run_inference(
+                    input_path, None, cfg, dry_run=True, strict_format=strict,
+                    progress_cb=lambda p: self.queue.put(("progress", ("infer", p))),
+                )
+            except Exception as exc:
+                msg = str(exc).lower()
+                if (cfg.get("device") != "cpu") and ("no kernel image" in msg or "hiperrornobinaryforgpu" in msg or "no binary for gpu" in msg):
+                    self.queue.put(("progress", ("infer", {"stage": "log", "line": "WARN: GPU kernel không tương thích, fallback CPU..."})))
+                    cfg2 = dict(cfg); cfg2["device"] = "cpu"
+                    return run_inference(
+                        input_path, None, cfg2, dry_run=True, strict_format=strict,
+                        progress_cb=lambda p: self.queue.put(("progress", ("infer", p))),
+                    )
+                raise
 
         self._write_log(f"infer dry-run: {Path(input_path).name} format={cfg['format']}")
         self._launch_worker("infer", target)
