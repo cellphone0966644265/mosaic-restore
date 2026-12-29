@@ -658,6 +658,24 @@ def _encoder_cmd(
 # ---------------------------------------------------------------------------
 # Main inference
 # ---------------------------------------------------------------------------
+def _union_bbox_from_mask(mask: np.ndarray, margin: int) -> tuple[int,int,int,int] | None:
+    # mask [H,W] bool/0-1
+    ys, xs = np.where(mask > 0)
+    if len(xs) == 0:
+        return None
+    h, w = mask.shape
+    x0 = max(0, int(xs.min()) - margin)
+    x1 = min(w, int(xs.max()) + 1 + margin)
+    y0 = max(0, int(ys.min()) - margin)
+    y1 = min(h, int(ys.max()) + 1 + margin)
+    # pad to multiples of 8 for conv nets
+    def _pad(v, maxv):
+        return min(maxv, ((v + 7) // 8) * 8)
+    x1 = _pad(x1 - x0, w - x0) + x0
+    y1 = _pad(y1 - y0, h - y0) + y0
+    return x0, y0, x1, y1
+
+
 def _process_chunk_eyes(
     frames_u8: np.ndarray,
     adapter: Any,
@@ -671,6 +689,7 @@ def _process_chunk_eyes(
 ) -> tuple[np.ndarray, dict[str, Any] | None, dict[str, Any], list[Any]]:
     import torch
     import torch.nn.functional as F
+    import cv2
     from .metrics import seam_error  # local import avoids cycles
 
     t_count, full_h, full_w, _ = frames_u8.shape
@@ -678,67 +697,100 @@ def _process_chunk_eyes(
     eyes = adapter.split_eyes(frames)
     out_eyes: list[np.ndarray] = []
     preview: dict[str, Any] | None = None
-    stats: dict[str, Any] = {"regions": 0, "patches": 0, "mask_pixels": 0}
+    stats: dict[str, Any] = {"regions": 0, "patches": 0, "mask_pixels": 0, "roi_mode": "roi_union"}
     local_cfg = InferConfig(**{**cfg.__dict__, "tile_size": patch_size})
     next_prev_masks: list[Any] = []
 
     for eye in eyes:
         h, w = eye.shape[1], eye.shape[2]
-        dirs = adapter.directions(h, w)
-        valid_np = adapter.in_domain(dirs)
-        x = torch.from_numpy(np.ascontiguousarray(eye.transpose(0, 3, 1, 2))).to(device)  # [T,3,h,w]
-        v = torch.as_tensor(valid_np, dtype=torch.float32, device=device).view(1, 1, 1, h, w)
+        dirs_full = adapter.directions(h, w)
+        valid_np = adapter.in_domain(dirs_full)
+        orig_eye = eye.copy()
+
+        # 1) Mask pass on downscaled frame (cheap) to find union ROI.
+        detect_max_w = min(w, max(256, int(cfg.width or w) if False else 768))
+        if w > detect_max_w:
+            scale = detect_max_w / float(w)
+            dw, dh = max(64, int(w * scale) // 8 * 8), max(64, int(h * scale) // 8 * 8)
+        else:
+            dw, dh = w, h
+        eye_small = eye
+        if (dw, dh) != (w, h):
+            eye_small = np.stack([
+                cv2.resize(eye[i], (dw, dh), interpolation=cv2.INTER_AREA) for i in range(t_count)
+            ], axis=0)
+        x_small = torch.from_numpy(np.ascontiguousarray(eye_small.transpose(0, 3, 1, 2))).to(device)
+        v_small = torch.as_tensor(adapter.in_domain(adapter.directions(dh, dw)), dtype=torch.float32, device=device).view(1,1,1,dh,dw)
         with torch.no_grad():
             ctx = torch.autocast(device_type="cuda", dtype=torch.bfloat16, enabled=use_amp and device == "cuda")
             with ctx:
-                out = model(x.unsqueeze(0), v, return_aux=False)
-            restored = out["restored"][0].float().clamp(0.0, 1.0)
-            mask_prob = torch.sigmoid(out["mask_logits"][0].float())[:, 0]  # [T,h,w]
-            del out
-            # Temporal carry-over: stabilize moving mosaic regions across chunks.
-            if prev_eye_masks is not None and len(prev_eye_masks) > len(next_prev_masks):
-                prev = prev_eye_masks[len(next_prev_masks)]
-                if prev is not None and prev.shape == mask_prob.shape[-2:]:
-                    # blend previous last-frame mask as prior for current first frame
-                    mask_prob = mask_prob.clone()
-                    mask_prob[0] = torch.maximum(mask_prob[0], prev.to(mask_prob.device) * 0.35)
-            if mask_prob.shape[0] > 1:
-                # simple temporal smoothing within chunk
-                smoothed = mask_prob.clone()
-                for ti in range(1, mask_prob.shape[0]):
-                    smoothed[ti] = torch.maximum(mask_prob[ti], smoothed[ti - 1] * 0.25)
-                for ti in range(mask_prob.shape[0] - 2, -1, -1):
-                    smoothed[ti] = torch.maximum(smoothed[ti], smoothed[ti + 1] * 0.25)
-                mask_prob = smoothed
-            next_prev_masks.append(mask_prob[-1].detach().clone())
-            # per-frame region counts (for progress/log)
-            frame_region_counts = []
-            for ti in range(mask_prob.shape[0]):
-                m_np = (mask_prob[ti].detach().cpu().numpy() >= cfg.mask_threshold).astype(np.uint8)
-                regs = extract_regions_spherical(m_np, dirs, adapter, min_pixels=cfg.min_region_pixels, margin_deg=cfg.margin_deg, max_regions=max(1, cfg.max_regions))
-                frame_region_counts.append(len(regs))
-            stats.setdefault("frame_region_counts", []).extend(frame_region_counts)
-            refined, eye_preview = refine_eye_with_patches(
-                x, restored, mask_prob, dirs, adapter, model, local_cfg, device, use_amp
-            )
-            refined = spherical_seam_blend(refined, x, dirs, adapter, cfg.seam_keep)
-            # Seam error (for preview statistics)
-            seam_w = seam_weight_map(dirs, adapter)
-            sw_t = torch.as_tensor(seam_w, dtype=torch.float32, device=device).view(1, 1, 1, h, w)
-            stats["seam_error"] = float(seam_error(refined.unsqueeze(0), x.unsqueeze(0), sw_t))
-            stats["mask_pixels"] += int((mask_prob > cfg.mask_threshold).sum().item())
-            stats["regions"] += int(eye_preview is not None)
-        out_eye = refined.detach().cpu().numpy().transpose(0, 2, 3, 1)
+                out_s = model(x_small.unsqueeze(0), v_small, return_aux=False)
+            mask_small = torch.sigmoid(out_s["mask_logits"][0].float())[:, 0]  # [T,dh,dw]
+            del out_s
+        mask_full = F.interpolate(mask_small.unsqueeze(1), size=(h, w), mode="bilinear", align_corners=False)[:,0]
+        # temporal smoothing/carry-over
+        if prev_eye_masks is not None and len(prev_eye_masks) > len(next_prev_masks):
+            prev = prev_eye_masks[len(next_prev_masks)]
+            if prev is not None and prev.shape == mask_full.shape[-2:]:
+                mask_full = mask_full.clone()
+                mask_full[0] = torch.maximum(mask_full[0], prev.to(mask_full.device) * 0.35)
+        if mask_full.shape[0] > 1:
+            smoothed = mask_full.clone()
+            for ti in range(1, mask_full.shape[0]):
+                smoothed[ti] = torch.maximum(mask_full[ti], smoothed[ti - 1] * 0.25)
+            for ti in range(mask_full.shape[0] - 2, -1, -1):
+                smoothed[ti] = torch.maximum(smoothed[ti], smoothed[ti + 1] * 0.25)
+            mask_full = smoothed
+        next_prev_masks.append(mask_full[-1].detach().clone())
+
+        mask_union = (mask_full.max(dim=0).values.detach().cpu().numpy() >= cfg.mask_threshold) & valid_np
+        frame_region_counts = []
+        for ti in range(mask_full.shape[0]):
+            m_np = (mask_full[ti].detach().cpu().numpy() >= cfg.mask_threshold).astype(np.uint8)
+            regs = extract_regions_spherical(m_np, dirs_full, adapter, min_pixels=cfg.min_region_pixels, margin_deg=cfg.margin_deg, max_regions=max(1, cfg.max_regions))
+            frame_region_counts.append(len(regs))
+        stats.setdefault("frame_region_counts", []).extend(frame_region_counts)
+
+        bbox = _union_bbox_from_mask(mask_union.astype(np.uint8), margin=max(16, min(h,w)//20))
+        out_eye = orig_eye.copy()
+        if bbox is None:
+            # no mosaic detected -> passthrough
+            out_eyes.append(out_eye)
+            continue
+
+        x0,y0,x1,y1 = bbox
+        # 2) Restore only union ROI (all regions together) once.
+        roi = orig_eye[:, y0:y1, x0:x1, :]
+        roi_t = torch.from_numpy(np.ascontiguousarray(roi.transpose(0, 3, 1, 2))).to(device)
+        rh, rw = roi.shape[1], roi.shape[2]
+        roi_dirs = adapter.directions(rh, rw)  # approximation for local crop; valid domain still clipped
+        roi_valid = adapter.in_domain(adapter.directions(rh, rw))
+        v_roi = torch.as_tensor(roi_valid, dtype=torch.float32, device=device).view(1,1,1,rh,rw)
+        with torch.no_grad():
+            ctx = torch.autocast(device_type="cuda", dtype=torch.bfloat16, enabled=use_amp and device == "cuda")
+            with ctx:
+                out_r = model(roi_t.unsqueeze(0), v_roi, return_aux=False)
+            restored_roi = out_r["restored"][0].float().clamp(0,1)
+            mask_roi = torch.sigmoid(out_r["mask_logits"][0].float())[:,0]
+            del out_r
+        # blend restored roi back into original using mask
+        mask_roi_up = mask_roi.unsqueeze(1)
+        base_roi = roi_t
+        comp = (restored_roi * mask_roi_up + base_roi * (1 - mask_roi_up)).clamp(0,1)
+        comp_np = comp.detach().cpu().numpy().transpose(0,2,3,1)
+        out_eye[:, y0:y1, x0:x1, :] = comp_np
+
+        stats["mask_pixels"] += int(mask_union.sum())
+        stats["regions"] += int(max(frame_region_counts) if frame_region_counts else 0)
+        if want_preview:
+            preview = {
+                "input": (np.clip(orig_eye[-1],0,1)*255).astype(np.uint8),
+                "restored_full": (np.clip(out_eye[-1],0,1)*255).astype(np.uint8),
+                "mask_full": (np.clip(mask_full[-1].detach().cpu().numpy(),0,1)*255).astype(np.uint8),
+                "mask": (np.clip(mask_full[-1].detach().cpu().numpy(),0,1)*255).astype(np.uint8),
+            }
+
         out_eyes.append(out_eye)
-        if want_preview and eye_preview is not None:
-            pv = dict(eye_preview)
-            pv["restored_full"] = (np.clip(out_eye[-1], 0, 1) * 255.0).round().astype(np.uint8)
-            orig = (np.clip(eye[-1], 0, 1) * 255.0).round().astype(np.uint8)
-            diff = np.abs(pv["restored_full"].astype(np.float32) - orig.astype(np.float32))
-            sw = seam_weight_map(dirs, adapter)[..., None].astype(np.float32)
-            pv["seam_diff"] = np.clip(diff * sw * 4.0, 0, 255).astype(np.uint8)
-            pv["mask_full"] = (pv["mask"])
-            preview = pv
     combined = adapter.combine_eyes(out_eyes)
     out_u8 = np.clip(combined * 255.0 + 0.5, 0, 255).astype(np.uint8)
     return out_u8, preview, stats, next_prev_masks
