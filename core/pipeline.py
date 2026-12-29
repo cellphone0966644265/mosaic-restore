@@ -307,6 +307,19 @@ def extract_regions_spherical(
 # ---------------------------------------------------------------------------
 # Spherical patch refinement & compositing for one eye
 # ---------------------------------------------------------------------------
+def _safe_grid_sample(src, grid, **kwargs):
+    import torch.nn.functional as F
+    try:
+        return F.grid_sample(src, grid, **kwargs)
+    except RuntimeError as e:
+        msg = str(e).lower()
+        if "no kernel image" in msg or "hiperrornobinaryforgpu" in msg or "no binary for gpu" in msg:
+            dev = src.device
+            out = F.grid_sample(src.float().cpu(), grid.float().cpu(), **kwargs)
+            return out.to(dev)
+        raise
+
+
 def _sample_mask_torch(image: Any, dirs: np.ndarray, adapter: Any):
     """Sample a 2-D mask [H,W] at directions (returns [n,m] float)."""
     import torch
@@ -316,7 +329,7 @@ def _sample_mask_torch(image: Any, dirs: np.ndarray, adapter: Any):
     grid_np, valid = adapter.normalized_coords(dirs)
     grid = torch.as_tensor(grid_np.astype(np.float32), device=image.device).unsqueeze(0)
     src = image.reshape(1, 1, h, w).float()
-    out = F.grid_sample(src, grid, mode="bilinear", padding_mode="border", align_corners=False)
+    out = _safe_grid_sample(src, grid, mode="bilinear", padding_mode="border", align_corners=False)
     return out.squeeze(0).squeeze(0), valid
 
 
