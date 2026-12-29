@@ -1387,7 +1387,7 @@ class MosaicRestoreGUI:
         self._fields2(
             inner, r, "Source / Mask only",
             lambda f: self._combo(f, self.train_source_type_var, ["clean", "censored"]),
-            lambda f: tk.Checkbutton(f, text="Mask only", variable=self.train_mask_only_var, bg=SURFACE, fg=TEXT, selectcolor=BG, activebackground=SURFACE, activeforeground=TEXT),
+            lambda f: tk.Checkbutton(f, text="Mask only", variable=self.train_mask_only_var, bg=SURFACE, fg=FG, selectcolor=BG, activebackground=SURFACE, activeforeground=FG),
         ); r += 1
         self._fields2(
             inner, r, "Mosaic regions",
