@@ -762,13 +762,15 @@ class Trainer:
                 total_steps = (max_steps if max_steps is not None else epochs * steps_per_epoch)
                 elapsed = time.time() - start_time
                 done = max(1, self.global_step)
-                fps = done / max(elapsed, 1e-6)
-                eta = max(0.0, (total_steps - self.global_step) / max(fps, 1e-6)) if max_steps is not None else 0.0
+                steps_per_sec = done / max(elapsed, 1e-6)
+                remaining = max(0, total_steps - self.global_step)
+                eta = remaining / max(steps_per_sec, 1e-6)
+                pct = 100.0 * self.global_step / max(1, total_steps)
                 lr_now = self.optimizer.param_groups[0]["lr"]
                 msg = (
-                    f"epoch {epoch + 1}/{epochs} step {self.global_step} loss={losses['total']:.4f} "
-                    f"charb={losses['charbonnier']:.4f} mask={losses['mask']:.4f} lr={lr_now:.2e} "
-                    f"t={step_time * 1000:.0f}ms chunk={used_t}"
+                    f"epoch {epoch + 1}/{epochs} step {self.global_step}/{total_steps} ({pct:5.1f}%) "
+                    f"loss={losses['total']:.4f} charb={losses['charbonnier']:.4f} mask={losses['mask']:.4f} "
+                    f"lr={lr_now:.2e} t={step_time * 1000:.0f}ms chunk={used_t} ETA {eta/60:.1f}m"
                 )
                 self._log(msg)
                 if self.progress_cb:
@@ -779,10 +781,12 @@ class Trainer:
                             "epochs": epochs,
                             "step": self.global_step,
                             "total_steps": total_steps,
+                            "pct": pct,
+                            "eta_sec": eta,
                             "loss": losses["total"],
                             "losses": losses,
                             "lr": lr_now,
-                            "fps": fps,
+                            "fps": steps_per_sec,
                             "eta": eta,
                             "elapsed": elapsed,
                             "line": msg,
