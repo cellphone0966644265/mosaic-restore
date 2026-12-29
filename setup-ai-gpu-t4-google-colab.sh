@@ -2,13 +2,13 @@
 # Setup môi trường AI + app Mosaic Restore cho Google Colab GPU Tesla T4.
 #   - PyTorch CUDA 12.6: dùng chung toàn hệ thống (/opt/ai/venv)
 #   - requirements.txt (thư viện không phụ thuộc phần cứng)
-#   - App Mosaic Restore cài vào /content/mosaic-restore + wrapper lệnh
+#   - App Mosaic Restore cài vào /opt/mosaic-restore
 # Tương đương setup-ai-amd-debian13.sh trên Debian 13 (khác phần GPU: CUDA thay vì ROCm).
 #
 # CÁCH DÙNG TRÊN COLAB:
-#   1. Upload cả thư mục dự án mosaic-restore vào /content (hoặc git clone)
-#   2. Chạy trong cell Colab:   !bash /content/mosaic-restore/setup-ai-gpu-t4-google-colab.sh
-#   3. Mọi user/tiến trình dùng:  !/opt/ai/venv/bin/python /content/mosaic-restore/mosaic_cli.py verify-env
+#   1. Git clone mã nguồn vào /opt/mosaic-restore-src (hoặc upload)
+#   2. Chạy trong cell Colab:   !bash /opt/mosaic-restore-src/setup-ai-gpu-t4-google-colab.sh
+#   3. Mọi user/tiến trình dùng:  !/opt/ai/venv/bin/python /opt/mosaic-restore/mosaic_cli.py verify-env
 #   (Mỗi lần Colab reset runtime thì chạy lại script này.)
 
 set -euo pipefail
@@ -87,13 +87,13 @@ fi
 
 # ---------- 5. Cài app Mosaic Restore + requirements.txt (không phụ thuộc phần cứng) ----------
 # Script nằm ở gốc dự án; scripts/install_app.sh chỉ copy file vận hành (GUI/CLI,
-# core/, adapters/, configs/, icon, smoke artifacts tối thiểu) vào /content/mosaic-restore,
+# core/, adapters/, configs/, icon, smoke artifacts tối thiểu) vào /opt/mosaic-restore,
 # chạy pip install -r requirements.txt và tạo wrapper lệnh. Setup scripts, tests, reports,
-# scripts dev, README.md, requirements.txt KHÔNG được cài vào /content/mosaic-restore.
+# scripts dev, README.md, requirements.txt KHÔNG được cài vào /opt/mosaic-restore.
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 APP_SRC="${MOSAIC_RESTORE_SRC:-}"
 if [ -z "$APP_SRC" ]; then
-    for cand in "$SCRIPT_DIR" "$SCRIPT_DIR/mosaic-restore" "$SCRIPT_DIR/.." "/content/mosaic-restore" "/opt/mosaic-restore"; do
+    for cand in "$SCRIPT_DIR" "$SCRIPT_DIR/mosaic-restore" "$SCRIPT_DIR/.." "/opt/mosaic-restore-src" "/opt/mosaic-restore" "/content/mosaic-restore"; do
         if [ -f "$cand/requirements.txt" ] && [ -f "$cand/mosaic_gui.py" ] && [ -f "$cand/scripts/install_app.sh" ]; then
             APP_SRC="$cand"
             break
@@ -102,7 +102,7 @@ if [ -z "$APP_SRC" ]; then
 fi
 if [ -z "$APP_SRC" ] || [ ! -f "$APP_SRC/scripts/install_app.sh" ]; then
     echo "LỖI: không tìm thấy mã nguồn Mosaic Restore (cần requirements.txt, mosaic_gui.py, scripts/install_app.sh)." >&2
-    echo "     Hãy upload cả thư mục mosaic-restore vào /content, hoặc đặt MOSAIC_RESTORE_SRC=/duong/dan/mosaic-restore." >&2
+    echo "     Hãy clone/upload mã nguồn vào /opt/mosaic-restore-src, hoặc đặt MOSAIC_RESTORE_SRC=/duong/dan/mosaic-restore." >&2
     exit 1
 fi
 # Cài giống bản Debian: app vào /opt/mosaic-restore (chỉ khác GPU/CUDA)
@@ -148,5 +148,5 @@ echo "    - Hoặc: !/opt/ai/venv/bin/python $APP_DEST/mosaic_cli.py verify-env"
 echo "    - GUI (nếu runtime có màn hình ảo/X): mosaic-restore"
 echo "    - Thư viện phụ trợ: $APP_SRC/requirements.txt (đã cài vào $VENV)"
 echo "==> Cài thêm thư viện dùng chung (cần root): /opt/ai/venv/bin/pip install <ten-goi>"
-echo "==> Lưu ý: /opt/ai và /content trên Colab là bộ nhớ tạm của runtime; nếu cần giữ lâu, mount Google Drive."
+echo "==> Lưu ý: /opt trên Colab là bộ nhớ tạm runtime; lưu checkpoint/output ra Google Drive."
 echo "==> Nếu thiếu VRAM (T4 có 16 GB): đặt PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True"
