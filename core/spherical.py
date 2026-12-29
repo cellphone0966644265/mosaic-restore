@@ -377,6 +377,20 @@ def normalized_grid_from_dirs(dirs: np.ndarray, adapter: Any) -> np.ndarray:
     return grid.astype(np.float32), valid
 
 
+def _grid_sample_safe(image_b, grid, *, padding_mode: str = "border"):
+    """grid_sample with gfx1103/ROCm kernel fallback (op-only CPU fallback)."""
+    import torch
+    import torch.nn.functional as F
+    try:
+        return F.grid_sample(image_b, grid, mode="bilinear", padding_mode=padding_mode, align_corners=False)
+    except RuntimeError as e:
+        msg = str(e).lower()
+        if "no kernel image" in msg or "hiperrornobinaryforgpu" in msg or "no binary for gpu" in msg:
+            dev = image_b.device
+            return F.grid_sample(image_b.float().cpu(), grid.float().cpu(), mode="bilinear", padding_mode=padding_mode, align_corners=False).to(dev)
+        raise
+
+
 def sample_erp_torch(image: Any, dirs: np.ndarray, adapter: Any, padding_mode: str = "border"):
     """Sample an eye ERP tensor [..., C, H, W] at spherical directions.
 
@@ -393,9 +407,7 @@ def sample_erp_torch(image: Any, dirs: np.ndarray, adapter: Any, padding_mode: s
         image_b = image
     grid = torch.as_tensor(grid_np, dtype=image_b.dtype, device=image_b.device)
     grid = grid.unsqueeze(0).expand(image_b.shape[0], -1, -1, -1)
-    out = F.grid_sample(
-        image_b, grid, mode="bilinear", padding_mode=padding_mode, align_corners=False
-    )
+    out = _grid_sample_safe(image_b, grid, padding_mode=padding_mode)
     if squeeze_batch:
         out = out.squeeze(0)
     return out, torch.as_tensor(valid, device=image_b.device)

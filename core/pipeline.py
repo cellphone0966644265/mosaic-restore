@@ -658,22 +658,86 @@ def _encoder_cmd(
 # ---------------------------------------------------------------------------
 # Main inference
 # ---------------------------------------------------------------------------
-def _union_bbox_from_mask(mask: np.ndarray, margin: int) -> tuple[int,int,int,int] | None:
-    # mask [H,W] bool/0-1
-    ys, xs = np.where(mask > 0)
-    if len(xs) == 0:
-        return None
+def _pad8(x: int, maxv: int) -> int:
+    return min(maxv, ((x + 7) // 8) * 8)
+
+
+def _component_boxes(mask: np.ndarray, margin_ratio: float = 0.35, margin_min: int = 12, max_boxes: int = 20) -> list[tuple[int,int,int,int]]:
+    """Return variable-size bboxes for connected mask components (x0,y0,x1,y1)."""
+    import cv2
     h, w = mask.shape
-    x0 = max(0, int(xs.min()) - margin)
-    x1 = min(w, int(xs.max()) + 1 + margin)
-    y0 = max(0, int(ys.min()) - margin)
-    y1 = min(h, int(ys.max()) + 1 + margin)
-    # pad to multiples of 8 for conv nets
-    def _pad(v, maxv):
-        return min(maxv, ((v + 7) // 8) * 8)
-    x1 = _pad(x1 - x0, w - x0) + x0
-    y1 = _pad(y1 - y0, h - y0) + y0
-    return x0, y0, x1, y1
+    m = (mask > 0).astype(np.uint8)
+    n, labels, stats, _ = cv2.connectedComponentsWithStats(m, connectivity=8)
+    boxes = []
+    for i in range(1, n):
+        x, y, bw, bh, area = stats[i]
+        if area <= 0:
+            continue
+        mx = max(margin_min, int(bw * margin_ratio))
+        my = max(margin_min, int(bh * margin_ratio))
+        x0 = max(0, int(x) - mx)
+        y0 = max(0, int(y) - my)
+        x1 = min(w, int(x + bw) + mx)
+        y1 = min(h, int(y + bh) + my)
+        # pad to multiple of 8 but keep variable size
+        x1 = max(x0 + 8, _pad8(x1 - x0, w - x0) + x0)
+        y1 = max(y0 + 8, _pad8(y1 - y0, h - y0) + y0)
+        x1 = min(w, x1)
+        y1 = min(h, y1)
+        if x1 - x0 < 8 or y1 - y0 < 8:
+            continue
+        boxes.append((x0, y0, x1, y1, int(area)))
+    # sort largest first
+    boxes.sort(key=lambda b: b[4], reverse=True)
+    boxes = [(x0,y0,x1,y1) for x0,y0,x1,y1,_ in boxes[:max_boxes]]
+    # merge overlapping boxes
+    merged = []
+    for b in boxes:
+        x0,y0,x1,y1 = b
+        changed = True
+        while changed:
+            changed = False
+            keep = []
+            for mbox in merged:
+                mx0,my0,mx1,my1 = mbox
+                inter = not (x1 <= mx0 or mx1 <= x0 or y1 <= my0 or my1 <= y0)
+                if inter:
+                    x0,y0,x1,y1 = min(x0,mx0),min(y0,my0),max(x1,mx1),max(y1,my1)
+                    changed = True
+                else:
+                    keep.append(mbox)
+            merged = keep
+        merged.append((x0,y0,x1,y1))
+    # ensure 8-aligned and in bounds
+    out = []
+    H,W = mask.shape
+    for x0,y0,x1,y1 in merged:
+        x1 = min(W, max(x0+8, _pad8(x1-x0, W-x0)+x0))
+        y1 = min(H, max(y0+8, _pad8(y1-y0, H-y0)+y0))
+        out.append((x0,y0,x1,y1))
+    return out
+
+
+def _merge_nearby_boxes(boxes: list[tuple[int,int,int,int]], gap: int = 24) -> list[tuple[int,int,int,int]]:
+    """Merge boxes that overlap or are within gap pixels; keeps variable sizes."""
+    merged = []
+    for b in boxes:
+        x0,y0,x1,y1 = b
+        changed = True
+        while changed:
+            changed = False
+            keep = []
+            for mbox in merged:
+                mx0,my0,mx1,my1 = mbox
+                near = not (x1 + gap <= mx0 or mx1 + gap <= x0 or y1 + gap <= my0 or my1 + gap <= y0)
+                if near:
+                    x0,y0,x1,y1 = min(x0,mx0),min(y0,my0),max(x1,mx1),max(y1,my1)
+                    changed = True
+                else:
+                    keep.append(mbox)
+            merged = keep
+        merged.append((x0,y0,x1,y1))
+    return merged
 
 
 def _process_chunk_eyes(
@@ -697,8 +761,7 @@ def _process_chunk_eyes(
     eyes = adapter.split_eyes(frames)
     out_eyes: list[np.ndarray] = []
     preview: dict[str, Any] | None = None
-    stats: dict[str, Any] = {"regions": 0, "patches": 0, "mask_pixels": 0, "roi_mode": "roi_union"}
-    local_cfg = InferConfig(**{**cfg.__dict__, "tile_size": patch_size})
+    stats: dict[str, Any] = {"regions": 0, "patches": 0, "mask_pixels": 0, "roi_mode": "roi_cluster"}
     next_prev_masks: list[Any] = []
 
     for eye in eyes:
@@ -707,8 +770,8 @@ def _process_chunk_eyes(
         valid_np = adapter.in_domain(dirs_full)
         orig_eye = eye.copy()
 
-        # 1) Mask pass on downscaled frame (cheap) to find union ROI.
-        detect_max_w = min(w, max(256, int(cfg.width or w) if False else 768))
+        # 1) Mask pass on downscaled frame (cheap) to find ROI regions.
+        detect_max_w = min(w, 768)
         if w > detect_max_w:
             scale = detect_max_w / float(w)
             dw, dh = max(64, int(w * scale) // 8 * 8), max(64, int(h * scale) // 8 * 8)
@@ -751,37 +814,48 @@ def _process_chunk_eyes(
             frame_region_counts.append(len(regs))
         stats.setdefault("frame_region_counts", []).extend(frame_region_counts)
 
-        bbox = _union_bbox_from_mask(mask_union.astype(np.uint8), margin=max(16, min(h,w)//20))
+        boxes = _component_boxes(mask_union.astype(np.uint8), margin_ratio=0.35, margin_min=12, max_boxes=max(1, cfg.max_regions))
         out_eye = orig_eye.copy()
-        if bbox is None:
-            # no mosaic detected -> passthrough
+        if not boxes:
             out_eyes.append(out_eye)
             continue
 
-        x0,y0,x1,y1 = bbox
-        # 2) Restore only union ROI (all regions together) once.
-        roi = orig_eye[:, y0:y1, x0:x1, :]
-        roi_t = torch.from_numpy(np.ascontiguousarray(roi.transpose(0, 3, 1, 2))).to(device)
-        rh, rw = roi.shape[1], roi.shape[2]
-        roi_dirs = adapter.directions(rh, rw)  # approximation for local crop; valid domain still clipped
-        roi_valid = adapter.in_domain(adapter.directions(rh, rw))
-        v_roi = torch.as_tensor(roi_valid, dtype=torch.float32, device=device).view(1,1,1,rh,rw)
-        with torch.no_grad():
-            ctx = torch.autocast(device_type="cuda", dtype=torch.bfloat16, enabled=use_amp and device == "cuda")
-            with ctx:
-                out_r = model(roi_t.unsqueeze(0), v_roi, return_aux=False)
-            restored_roi = out_r["restored"][0].float().clamp(0,1)
-            mask_roi = torch.sigmoid(out_r["mask_logits"][0].float())[:,0]
-            del out_r
-        # blend restored roi back into original using mask
-        mask_roi_up = mask_roi.unsqueeze(1)
-        base_roi = roi_t
-        comp = (restored_roi * mask_roi_up + base_roi * (1 - mask_roi_up)).clamp(0,1)
-        comp_np = comp.detach().cpu().numpy().transpose(0,2,3,1)
-        out_eye[:, y0:y1, x0:x1, :] = comp_np
-
+        # 2) Group nearby regions into variable-size clusters (keep layout). Far-apart clusters stay separate.
+        boxes = _merge_nearby_boxes(boxes, gap=max(16, min(h,w)//40))
+        # 3) Process each cluster bbox once (variable size, no fixed tile). One pass per cluster.
         stats["mask_pixels"] += int(mask_union.sum())
         stats["regions"] += int(max(frame_region_counts) if frame_region_counts else 0)
+        for (x0,y0,x1,y1) in boxes:
+            bh, bw = y1-y0, x1-x0
+            roi = orig_eye[:, y0:y1, x0:x1, :].copy()
+            # focus canvas: keep real context, blackout only outside valid+mask-context? keep original for context.
+            roi_t = torch.from_numpy(np.ascontiguousarray(roi.transpose(0, 3, 1, 2))).to(device)
+            # mask guide for this ROI (soft). Model also predicts mask.
+            roi_mask = mask_full[:, y0:y1, x0:x1].unsqueeze(1)  # [T,1,bh,bw]
+            # Build input: pixels outside mask-context are set to 0 (black) to focus model; mask channel tells model.
+            # Keep a small context (already in bbox margin). Use mask>thr as focus, but keep context pixels as original.
+            focus = (roi_mask > max(0.1, cfg.mask_threshold * 0.5)).float()
+            # dilate focus for context
+            k = max(3, min(31, (max(bh,bw)//20)*2+1))
+            kernel = torch.ones(1,1,k,k, device=device, dtype=roi_mask.dtype)
+            focus_ctx = torch.clamp(F.conv2d(focus.reshape(-1,1,bh,bw), kernel, padding=k//2), 0, 1).reshape(t_count,1,bh,bw)
+            roi_in = roi_t * focus_ctx + roi_t * (1 - focus_ctx) * 0.0  # outside focus -> black (as requested)
+            v_roi = torch.ones(1,1,1,bh,bw, dtype=torch.float32, device=device)
+            with torch.no_grad():
+                ctx = torch.autocast(device_type="cuda", dtype=torch.bfloat16, enabled=use_amp and device == "cuda")
+                with ctx:
+                    out_r = model(roi_in.unsqueeze(0), v_roi, return_aux=False)
+                restored_roi = out_r["restored"][0].float().clamp(0,1)
+                mask_roi = torch.sigmoid(out_r["mask_logits"][0].float())[:,0].unsqueeze(1)
+                del out_r
+            # composite back: only replace focused/masked pixels, keep original elsewhere
+            comp_mask = torch.clamp(torch.maximum(roi_mask, mask_roi) * focus_ctx, 0.0, 1.0)
+            base = torch.from_numpy(np.ascontiguousarray(roi.transpose(0,3,1,2))).to(device)
+            comp = (restored_roi * comp_mask + base * (1.0 - comp_mask)).clamp(0,1)
+            out_eye[:, y0:y1, x0:x1, :] = comp.detach().cpu().numpy().transpose(0,2,3,1)
+            stats["patches"] += 1
+            del roi_t, roi_in, restored_roi, mask_roi, comp, base
+        stats["atlas"] = {"boxes": len(boxes)}
         if want_preview:
             preview = {
                 "input": (np.clip(orig_eye[-1],0,1)*255).astype(np.uint8),
