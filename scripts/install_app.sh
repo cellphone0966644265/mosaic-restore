@@ -99,7 +99,7 @@ copy_runtime_tree() {
     cp "$src"/configs/*.yaml "$dst/configs/"
     cp "$src/assets/icon.png" "$dst/assets/"
     # Copy full artifacts tree (checkpoints/datasets/previews/log dirs) so
-    # paths match the app defaults after install.
+    # paths match the app defaults after install. (includes sample_* dataset dirs)
     if [ -d "$src/artifacts" ]; then
         cp -a "$src/artifacts/." "$dst/artifacts/"
     fi

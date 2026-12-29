@@ -698,6 +698,13 @@ def _process_chunk_eyes(
                     smoothed[ti] = torch.maximum(smoothed[ti], smoothed[ti + 1] * 0.25)
                 mask_prob = smoothed
             next_prev_masks.append(mask_prob[-1].detach().clone())
+            # per-frame region counts (for progress/log)
+            frame_region_counts = []
+            for ti in range(mask_prob.shape[0]):
+                m_np = (mask_prob[ti].detach().cpu().numpy() >= cfg.mask_threshold).astype(np.uint8)
+                regs = extract_regions_spherical(m_np, dirs, adapter, min_pixels=cfg.min_region_pixels, margin_deg=cfg.margin_deg, max_regions=max(1, cfg.max_regions))
+                frame_region_counts.append(len(regs))
+            stats.setdefault("frame_region_counts", []).extend(frame_region_counts)
             refined, eye_preview = refine_eye_with_patches(
                 x, restored, mask_prob, dirs, adapter, model, local_cfg, device, use_amp
             )
@@ -867,8 +874,7 @@ def run_inference(
                 rate = frames_done / elapsed
                 eta = (max(0, total_frames - frames_done) / rate) if (total_frames and rate > 0) else 0.0
                 if progress_cb:
-                    progress_cb(
-                        {
+                    ev = {
                             "stage": "infer",
                             "done": frames_done,
                             "total": total_frames or 0,
@@ -880,7 +886,12 @@ def run_inference(
                             "stats": stats_last,
                             "oom_reductions": oom_reductions,
                         }
-                    )
+                    fr = (stats_last or {}).get("frame_region_counts") or []
+                    if fr:
+                        tail = fr[-min(len(fr), 16):]
+                        ev["frame_region_counts"] = tail
+                        ev["message"] = f"regions/frame(last)={tail[-1]} max={max(fr)} counts={tail}"
+                    progress_cb(ev)
                 if cancel_event is not None and cancel_event.is_set():
                     raise InterruptedError("inference cancelled by user")
     except BaseException:

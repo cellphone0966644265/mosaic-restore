@@ -486,7 +486,18 @@ class Trainer:
         model_cfg = ModelConfig.from_dict(cfg.get("model", {}))
         self.model = UnifiedChunkModel(model_cfg).to(self.device)
         self.optimizer = torch_optimizer(self.model, tcfg)
-        self.loss_fn = TotalLoss(cfg.get("loss", {}))
+        loss_cfg = dict(cfg.get("loss", {}))
+        self.mask_only = bool(cfg.get("train", {}).get("mask_only", False))
+        self.source_type = str(cfg.get("data", {}).get("source_type", "clean")).lower()
+        if self.mask_only:
+            # Keep only mask-related losses; useful for censored/mask-only training.
+            for k in ("charbonnier", "edge", "perceptual", "temporal", "recon", "l1", "ssim"):
+                if k in loss_cfg:
+                    loss_cfg[k] = 0.0
+                else:
+                    loss_cfg.setdefault(k, 0.0)
+            loss_cfg.setdefault("mask", 1.0)
+        self.loss_fn = TotalLoss(loss_cfg)
         self.seam_weights: dict[int, Any] = {}
         self.history: list[dict[str, Any]] = []
         self.global_step = 0
@@ -566,6 +577,23 @@ class Trainer:
     def _prep_batch(self, frames_clean: np.ndarray, generator: SphericalSyntheticMosaicGenerator):
         import torch
 
+        if self.source_type == "censored" and self.mask_only:
+            # Censored input: no clean target. Use model prediction as pseudo-mask target.
+            x = torch.from_numpy(np.ascontiguousarray(frames_clean.transpose(0, 1, 4, 2, 3))).to(self.device)
+            y = x.detach()
+            self.model.eval()
+            with torch.no_grad():
+                with self._autocast():
+                    pred = self.model(x)
+                    logits = pred["mask_logits"] if isinstance(pred, dict) else pred
+                    if logits.shape[2] == 2:
+                        logits = logits[:, :, 0:1]
+                    pseudo = (torch.sigmoid(logits.float()) > 0.5).float()
+            self.model.train()
+            mask = pseudo
+            b, t, _, h, w = x.shape
+            sw = self._seam_tensor(h, w)
+            return x, y, mask, sw, {"corrupted": frames_clean, "target": frames_clean, "mask": mask.detach().cpu().numpy(), "meta": {"pseudo": True}}
         synth = synthesize_chunk_batch(frames_clean, self.adapter, generator)
         x = torch.from_numpy(np.ascontiguousarray(synth["corrupted"].transpose(0, 1, 4, 2, 3))).to(self.device)
         y = torch.from_numpy(np.ascontiguousarray(synth["target"].transpose(0, 1, 4, 2, 3))).to(self.device)

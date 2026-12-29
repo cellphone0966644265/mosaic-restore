@@ -215,7 +215,7 @@ def _infer_progress_printer():
         elif done is not None: parts.append(f"frame {done}")
         if ev.get("fps") is not None: parts.append(f"{float(ev.get('fps')):.2f} fps")
         if ev.get("eta") is not None: parts.append(f"ETA {float(ev.get('eta')):.1f}s")
-        if ev.get("message") and not parts: parts.append(str(ev.get("message")))
+        if ev.get("message"): parts.append(str(ev.get("message")))
         if parts:
             msg = " ".join(parts)
             pad = max(0, last_len[0] - len(msg))
@@ -299,6 +299,19 @@ def cmd_train(args: argparse.Namespace) -> int:
         overrides["seed"] = args.seed
     if getattr(args, "format", None):
         overrides["adapter"] = args.format
+    if getattr(args, "mask_only", False):
+        overrides["train.mask_only"] = True
+    if getattr(args, "source_type", None):
+        overrides["data.source_type"] = args.source_type
+    # Convenience: --clean-video / --censored-video
+    if not getattr(args, "video", None):
+        if getattr(args, "clean_video", None):
+            args.video = args.clean_video
+            overrides.setdefault("data.source_type", "clean")
+        elif getattr(args, "censored_video", None):
+            args.video = args.censored_video
+            overrides.setdefault("data.source_type", "censored")
+            overrides.setdefault("train.mask_only", True)
 
     extraction: dict[str, Any] | None = None
     if getattr(args, "video", None):
@@ -474,6 +487,11 @@ def build_parser() -> argparse.ArgumentParser:
                     help="minimum synthetic mosaic regions per chunk/eye")
     pt.add_argument("--max-regions", type=int, default=None,
                     help="maximum synthetic mosaic regions per chunk/eye (e.g. 20)")
+    pt.add_argument("--mask-only", action="store_true", help="train mask detector only (disable restore losses)")
+    pt.add_argument("--source-type", choices=["clean", "censored"], default=None,
+                    help="clean=synthetic mosaic training; censored=mask-only pseudo-label training")
+    pt.add_argument("--censored-video", default=None, help="censored video for mask-only training")
+    pt.add_argument("--clean-video", default=None, help="clean video alias for --video")
     pt.add_argument("--seed", type=int, default=None)
     pt.set_defaults(func=cmd_train)
 

@@ -1337,6 +1337,8 @@ class MosaicRestoreGUI:
         self.train_max_regions_var = tk.StringVar(value="20")
         self.train_max_width_var = tk.StringVar(value="512")
         self.train_lookahead_var = tk.StringVar(value="2")
+        self.train_mask_only_var = tk.BooleanVar(value=False)
+        self.train_source_type_var = tk.StringVar(value="clean")
         self.lr_var = tk.StringVar(value="0.0002")
         self.tprec_var = tk.StringVar(value="fp32")
         self.resume_var = tk.StringVar(value="auto" if last_ckpt.is_file() else "")
@@ -1850,6 +1852,10 @@ class MosaicRestoreGUI:
         raw_lh = self.train_lookahead_var.get().strip()
         if raw_lh:
             overrides["data.lookahead_chunks"] = max(1, int(float(raw_lh)))
+        if hasattr(self, 'train_mask_only_var') and self.train_mask_only_var.get():
+            overrides["train.mask_only"] = True
+        if hasattr(self, 'train_source_type_var'):
+            overrides["data.source_type"] = self.train_source_type_var.get().strip() or 'clean'
         return overrides
 
     def _update_train(self, *_args: Any) -> None:
