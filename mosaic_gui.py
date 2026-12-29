@@ -1985,19 +1985,36 @@ class MosaicRestoreGUI:
     def _refresh_train_info(self, extra: str = "") -> None:
         path = self.resume_var.get().strip() if hasattr(self, "resume_var") else ""
         if not path or path.lower() == "auto":
-            cand = Path(self.ckpt_dir_var.get().strip() or (self.out_dir / "checkpoints")) / "last.pt"
+            ckdir = self.ckpt_dir_var.get().strip() if hasattr(self, "ckpt_dir_var") else ""
+            cand = Path(ckdir or (getattr(self, "out_dir", Path(".")) / "checkpoints")) / "last.pt"
             path = str(cand) if cand.is_file() else ""
         info = "Checkpoint: (chưa có) | params: - | steps: - | epoch: -"
         self._train_steps_before = 0
         try:
             if path and Path(path).is_file():
                 import torch
-                ck = torch.load(path, map_location="cpu")
+                try:
+                    ck = torch.load(path, map_location="cpu", weights_only=False)
+                except TypeError:
+                    ck = torch.load(path, map_location="cpu")
                 params = ck.get("parameters") or 0
-                gs = ck.get("global_step") or 0
+                gs = ck.get("global_step") or ck.get("step") or 0
                 ep = ck.get("epoch") or 0
+                hist = ck.get("history") or []
+                if hist and isinstance(hist, list):
+                    last = hist[-1] if isinstance(hist[-1], dict) else {}
+                    gs = gs or last.get("global_step") or last.get("step") or 0
+                    ep = ep or last.get("epoch") or 0
+                # estimate params from state dict if missing
+                if not params:
+                    sd = ck.get("model") or ck.get("model_state_dict") or {}
+                    if isinstance(sd, dict):
+                        try:
+                            params = sum(int(v.numel()) for v in sd.values() if hasattr(v,'numel'))
+                        except Exception:
+                            params = 0
                 self._train_steps_before = int(gs)
-                best = ck.get("best_metrics") or {}
+                best = ck.get("best_metrics") or ck.get("metrics") or {}
                 psnr = best.get("psnr")
                 extra2 = f" | psnr={psnr:.2f}" if isinstance(psnr,(int,float)) else ""
                 info = f"Checkpoint: {Path(path).name} | params={int(params):,} | steps={int(gs):,} | epoch={int(ep)}{extra2}"
