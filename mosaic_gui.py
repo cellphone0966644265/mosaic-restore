@@ -1339,7 +1339,7 @@ class MosaicRestoreGUI:
         self.train_lookahead_var = tk.StringVar(value="2")
         self.train_mask_only_var = tk.BooleanVar(value=False)
         self.train_source_type_var = tk.StringVar(value="clean")
-        self.train_info_var = tk.StringVar(value="Params: - | steps: - | epochs: -")
+        self.train_info_var = tk.StringVar(value="last: params=-, steps=-, epoch=- | best: params=-, steps=-, epoch=-")
         try:
             self.master.after(1000, self._refresh_train_info)
         except Exception:
@@ -1983,43 +1983,56 @@ class MosaicRestoreGUI:
         self._launch_worker("infer", target)
 
     def _refresh_train_info(self, extra: str = "") -> None:
-        path = self.resume_var.get().strip() if hasattr(self, "resume_var") else ""
-        if not path or path.lower() == "auto":
-            ckdir = self.ckpt_dir_var.get().strip() if hasattr(self, "ckpt_dir_var") else ""
-            cand = Path(ckdir or (getattr(self, "out_dir", Path(".")) / "checkpoints")) / "last.pt"
-            path = str(cand) if cand.is_file() else ""
-        info = "Checkpoint: (chưa có) | params: - | steps: - | epoch: -"
+        def _read_ck(p: Path):
+            import torch
+            try:
+                ck = torch.load(p, map_location="cpu", weights_only=False)
+            except TypeError:
+                ck = torch.load(p, map_location="cpu")
+            params = ck.get("parameters") or 0
+            gs = ck.get("global_step") or ck.get("step") or 0
+            ep = ck.get("epoch") or 0
+            hist = ck.get("history") or []
+            if hist and isinstance(hist, list) and hist:
+                last = hist[-1] if isinstance(hist[-1], dict) else {}
+                gs = gs or last.get("global_step") or last.get("step") or 0
+                ep = ep or last.get("epoch") or 0
+            if not params:
+                sd = ck.get("model") or ck.get("model_state_dict") or {}
+                if isinstance(sd, dict):
+                    try:
+                        params = sum(int(v.numel()) for v in sd.values() if hasattr(v, "numel"))
+                    except Exception:
+                        params = 0
+            best = ck.get("best_metrics") or ck.get("metrics") or {}
+            psnr = best.get("psnr")
+            return int(params), int(gs), int(ep), psnr
+
+        ckdir = self.ckpt_dir_var.get().strip() if hasattr(self, "ckpt_dir_var") else ""
+        base = Path(ckdir or (getattr(self, "out_dir", Path(".")) / "checkpoints"))
+        last_p = base / "last.pt"
+        best_p = base / "best.pt"
         self._train_steps_before = 0
+        parts = []
         try:
-            if path and Path(path).is_file():
-                import torch
-                try:
-                    ck = torch.load(path, map_location="cpu", weights_only=False)
-                except TypeError:
-                    ck = torch.load(path, map_location="cpu")
-                params = ck.get("parameters") or 0
-                gs = ck.get("global_step") or ck.get("step") or 0
-                ep = ck.get("epoch") or 0
-                hist = ck.get("history") or []
-                if hist and isinstance(hist, list):
-                    last = hist[-1] if isinstance(hist[-1], dict) else {}
-                    gs = gs or last.get("global_step") or last.get("step") or 0
-                    ep = ep or last.get("epoch") or 0
-                # estimate params from state dict if missing
-                if not params:
-                    sd = ck.get("model") or ck.get("model_state_dict") or {}
-                    if isinstance(sd, dict):
-                        try:
-                            params = sum(int(v.numel()) for v in sd.values() if hasattr(v,'numel'))
-                        except Exception:
-                            params = 0
-                self._train_steps_before = int(gs)
-                best = ck.get("best_metrics") or ck.get("metrics") or {}
-                psnr = best.get("psnr")
-                extra2 = f" | psnr={psnr:.2f}" if isinstance(psnr,(int,float)) else ""
-                info = f"Checkpoint: {Path(path).name} | params={int(params):,} | steps={int(gs):,} | epoch={int(ep)}{extra2}"
+            if last_p.is_file():
+                params, gs, ep, psnr = _read_ck(last_p)
+                self._train_steps_before = gs
+                ptxt = f"params={params:,}" if params else "params=-"
+                s = f"last: {ptxt}, steps={gs:,}, epoch={ep}"
+                if isinstance(psnr, (int, float)):
+                    s += f", psnr={psnr:.2f}"
+                parts.append(s)
+            if best_p.is_file():
+                params, gs, ep, psnr = _read_ck(best_p)
+                ptxt = f"params={params:,}" if params else "params=-"
+                s = f"best: {ptxt}, steps={gs:,}, epoch={ep}"
+                if isinstance(psnr, (int, float)):
+                    s += f", psnr={psnr:.2f}"
+                parts.append(s)
         except Exception:
             pass
+        info = " | ".join(parts) if parts else "Checkpoint: (chưa có) | params: - | steps: - | epoch: -"
         if extra:
             info = info + " | " + extra
         if hasattr(self, "train_info_var"):
