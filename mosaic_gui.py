@@ -1328,7 +1328,7 @@ class MosaicRestoreGUI:
         self.train_max_frames_var = tk.StringVar(value="")
         self.dataset_var = tk.StringVar(value="")  # RAM mode: no frame cache on disk
         self.ckpt_dir_var = tk.StringVar(value=str(self.out_dir / "checkpoints"))
-        self.train_mode_var = tk.StringVar(value="fast_restorer")
+        self.train_mode_var = tk.StringVar(value="hq_inpaint")
         self.epochs_var = tk.StringVar(value="1")
         self.spe_var = tk.StringVar(value="all")
         self.tchunk_var = tk.StringVar(value="4")
@@ -1365,14 +1365,7 @@ class MosaicRestoreGUI:
         ); r += 1
         self._entry_row(inner, r, "Checkpoint dir", self.ckpt_dir_var, browse="dir"); r += 1
 
-        self._form_label(inner, r, "Model mode")
-        seg = SegmentedControl(
-            inner,
-            [("fast_restorer", "Fast restorer"), ("hq_inpaint", "HQ inpaint")],
-            self.train_mode_var, bg=SURFACE, command=self._update_train,
-        )
-        seg.grid(row=r, column=1, columnspan=2, sticky="ew", pady=S(4))
-        r += 1
+        # Model cố định: hq_inpaint
 
         self._fields2(
             inner, r, "Epochs / Steps",
@@ -1848,7 +1841,7 @@ class MosaicRestoreGUI:
             "data.batch_size": int(self.batch_var.get().strip() or 1),
             "generator.min_regions": min_regions,
             "generator.max_regions": max_regions,
-            "model.mode": self.train_mode_var.get().strip() or "fast_restorer",
+            "model.mode": "hq_inpaint",
             "train.epochs": int(self.epochs_var.get().strip() or 1),
             "train.steps_per_epoch": parse_steps_per_epoch(self.spe_var.get()),
             "train.lr": float(self.lr_var.get().strip() or 2e-4),
