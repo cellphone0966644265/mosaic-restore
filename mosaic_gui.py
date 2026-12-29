@@ -1339,6 +1339,11 @@ class MosaicRestoreGUI:
         self.train_lookahead_var = tk.StringVar(value="2")
         self.train_mask_only_var = tk.BooleanVar(value=False)
         self.train_source_type_var = tk.StringVar(value="clean")
+        self.train_info_var = tk.StringVar(value="Params: - | steps: - | epochs: -")
+        try:
+            self.master.after(1000, self._refresh_train_info)
+        except Exception:
+            pass
         self.lr_var = tk.StringVar(value="0.0002")
         self.tprec_var = tk.StringVar(value="fp32")
         self.resume_var = tk.StringVar(value="auto" if last_ckpt.is_file() else "")
@@ -1401,6 +1406,9 @@ class MosaicRestoreGUI:
         ); r += 1
 
         self._entry_row(inner, r, "Resume ckpt", self.resume_var, browse="open", filetypes=[("Checkpoint", "*.pt *.pth"), ("All files", "*.*")]); r += 1
+
+        tk.Label(inner, textvariable=self.train_info_var, bg=SURFACE, fg=FG_SOFT, font=F_SMALL, anchor="w", justify="left", wraplength=S(420)).grid(row=r, column=0, columnspan=3, sticky="ew", pady=(S(2), 0))
+        r += 1
 
         self.train_device = DeviceBanner(inner)
         self.train_device.grid(row=r, column=0, columnspan=3, sticky="ew", pady=(S(2), S(0)))
@@ -1974,7 +1982,34 @@ class MosaicRestoreGUI:
         self._write_log(f"infer dry-run: {Path(input_path).name} format={cfg['format']}")
         self._launch_worker("infer", target)
 
+    def _refresh_train_info(self, extra: str = "") -> None:
+        path = self.resume_var.get().strip() if hasattr(self, "resume_var") else ""
+        if not path or path.lower() == "auto":
+            cand = Path(self.ckpt_dir_var.get().strip() or (self.out_dir / "checkpoints")) / "last.pt"
+            path = str(cand) if cand.is_file() else ""
+        info = "Checkpoint: (chưa có) | params: - | steps: - | epoch: -"
+        self._train_steps_before = 0
+        try:
+            if path and Path(path).is_file():
+                import torch
+                ck = torch.load(path, map_location="cpu")
+                params = ck.get("parameters") or 0
+                gs = ck.get("global_step") or 0
+                ep = ck.get("epoch") or 0
+                self._train_steps_before = int(gs)
+                best = ck.get("best_metrics") or {}
+                psnr = best.get("psnr")
+                extra2 = f" | psnr={psnr:.2f}" if isinstance(psnr,(int,float)) else ""
+                info = f"Checkpoint: {Path(path).name} | params={int(params):,} | steps={int(gs):,} | epoch={int(ep)}{extra2}"
+        except Exception:
+            pass
+        if extra:
+            info = info + " | " + extra
+        if hasattr(self, "train_info_var"):
+            self.train_info_var.set(info)
+
     def start_train(self) -> None:
+        self._refresh_train_info()
         cfg_path = self.train_cfg_var.get().strip()
         if not cfg_path or not Path(cfg_path).is_file():
             self._show_error("train", f"Training config not found: {cfg_path or '(empty)'}")
@@ -2279,11 +2314,15 @@ class MosaicRestoreGUI:
             best_ckpt = res.get("best_checkpoint") or res.get("last_checkpoint")
             if best_ckpt:
                 self.train_best_label.configure(text=f"Best checkpoint: {Path(str(best_ckpt)).name}")
+            params_n = int(res.get('parameters') or 0)
+            before = int(getattr(self, '_train_steps_before', 0) or 0)
+            added = max(0, step - before)
             line = (
-                f"Training complete · {step} steps · {int(res.get('parameters') or 0):,} params · "
+                f"Training complete · params {params_n:,} · +{added} steps (tổng {step}) · "
                 f"{res.get('device')} {res.get('precision')} → {Path(str(res.get('last_checkpoint') or self.ckpt_dir_var.get())).name}"
             )
             self._set_log2("train", line)
+            self._refresh_train_info(extra=f"+{added} step, tổng {step}")
             log_fields = ("global_step", "epochs", "best_checkpoint", "last_checkpoint", "parameters", "device", "precision", "dataset_root")
             self._write_log("train complete: " + json.dumps({k: res.get(k) for k in log_fields if k in res}, ensure_ascii=False, default=str))
             self.master.after(120, self._refresh_vram)
