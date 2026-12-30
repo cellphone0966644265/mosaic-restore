@@ -779,17 +779,18 @@ def _select_threshold_for_regions(score: np.ndarray, valid_np: np.ndarray, adapt
 
 
 def _heuristic_mosaic_mask(frame_rgb: np.ndarray, min_area: int = 64, adapter: Any = None) -> np.ndarray:
-    """Spherical-space square pixelation detector on tangent patches (no cv2 2D ops)."""
+    """Spherical-space square pixelation detector on tangent patches (GPU when available)."""
     import torch
     import torch.nn.functional as F
+    dev = torch.device("cuda") if torch.cuda.is_available() else torch.device("cpu")
     img = frame_rgb.astype(np.float32)
     if img.max() > 1.5:
         img = img / 255.0
     h, w = img.shape[:2]
-    score = np.zeros((h, w), dtype=np.float32)
-    weight = np.zeros((h, w), dtype=np.float32)
+    score = torch.zeros((h, w), dtype=torch.float32, device=dev)
+    weight = torch.zeros((h, w), dtype=torch.float32, device=dev)
     ad = adapter or default_adapter
-    # spherical grid of tangent patch centers
+    img_t = torch.from_numpy(np.ascontiguousarray(img.transpose(2,0,1))).unsqueeze(0).to(dev)
     lat_steps = max(6, h // 96)
     lon_steps = max(12, w // 96)
     lats = np.linspace(-math.pi/2*0.95, math.pi/2*0.95, lat_steps)
@@ -801,14 +802,12 @@ def _heuristic_mosaic_mask(frame_rgb: np.ndarray, min_area: int = 64, adapter: A
                 dirs = tangent_patch_directions(center, rx=math.radians(12), ry=math.radians(12), size=96, rotation=0.0)
             except Exception:
                 continue
-            patch_t, valid = sample_erp_torch(
-                torch.from_numpy(np.ascontiguousarray(img.transpose(2,0,1))).unsqueeze(0),
-                dirs, ad, padding_mode="border")
+            patch_t, valid = sample_erp_torch(img_t, dirs, ad, padding_mode="border")
             patch = patch_t[0]  # [3,P,P]
-            valid_np = valid.detach().cpu().numpy().astype(bool)
-            if valid_np.mean() < 0.2:
+            valid_t = valid.to(dev).float()
+            if float(valid_t.mean()) < 0.2:
                 continue
-            gray = (0.299*patch[0] + 0.587*patch[1] + 0.114*patch[2]).unsqueeze(0).unsqueeze(0)  # [1,1,P,P]
+            gray = (0.299*patch[0] + 0.587*patch[1] + 0.114*patch[2]).unsqueeze(0).unsqueeze(0)
             s_patch = torch.zeros_like(gray)
             P = gray.shape[-1]
             for bs in (6, 8, 12, 16, 24):
@@ -816,32 +815,32 @@ def _heuristic_mosaic_mask(frame_rgb: np.ndarray, min_area: int = 64, adapter: A
                 small = F.interpolate(gray, size=(g,g), mode='bilinear', align_corners=False)
                 up = F.interpolate(small, size=(P,P), mode='nearest')
                 diff = torch.abs(gray - up)
-                # blur via avg pool
                 k = bs if bs%2==1 else bs+1
                 pad = k//2
                 flat = 1.0 - torch.clamp(F.avg_pool2d(diff, kernel_size=k, stride=1, padding=pad) * 20.0, 0, 1)
-                # sobel-like gradients
                 gx = torch.abs(up[:, :, :, 2:] - up[:, :, :, :-2])
                 gy = torch.abs(up[:, :, 2:, :] - up[:, :, :-2, :])
                 gx = F.pad(gx, (1,1,0,0)); gy = F.pad(gy, (0,0,1,1))
                 grid_e = F.avg_pool2d(torch.clamp((gx+gy)*6.0,0,1), kernel_size=7, stride=1, padding=3)
                 s_patch = torch.maximum(s_patch, flat * (0.4 + 0.6*grid_e))
-            s_patch = (s_patch[0,0].detach().cpu().numpy() * valid_np.astype(np.float32)).astype(np.float32)
+            s_patch = (s_patch[0,0] * valid_t).clamp(0,1)
             try:
                 grid_np, v2 = ad.normalized_coords(dirs)
                 xs = ((grid_np[...,0] + 1) * 0.5 * (w-1)).astype(np.int32)
                 ys = ((grid_np[...,1] + 1) * 0.5 * (h-1)).astype(np.int32)
                 ok = v2 & (xs>=0)&(xs<w)&(ys>=0)&(ys<h)
-                np.add.at(score, (ys[ok], xs[ok]), s_patch[ok])
-                np.add.at(weight, (ys[ok], xs[ok]), 1.0)
+                ys_t = torch.as_tensor(ys[ok], device=dev, dtype=torch.long)
+                xs_t = torch.as_tensor(xs[ok], device=dev, dtype=torch.long)
+                vals = torch.as_tensor(s_patch.detach().cpu().numpy()[ok], device=dev, dtype=torch.float32)
+                score.index_put_((ys_t, xs_t), vals, accumulate=True)
+                weight.index_put_((ys_t, xs_t), torch.ones_like(vals), accumulate=True)
             except Exception:
                 continue
-    out = np.zeros((h,w), dtype=np.float32)
+    out = torch.zeros((h,w), dtype=torch.float32, device=dev)
     nz = weight > 0
     out[nz] = score[nz] / weight[nz]
-    # keep absolute score (no normalize-to-max); threshold decides mask
-    out = np.clip(out, 0.0, 1.0)
-    return out
+    out = out.clamp(0.0, 1.0)
+    return out.detach().cpu().numpy().astype(np.float32)
 
 
 def _merge_nearby_boxes(boxes: list[tuple[int,int,int,int]], gap: int = 24) -> list[tuple[int,int,int,int]]:
