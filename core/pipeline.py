@@ -771,7 +771,8 @@ def _select_threshold_for_regions(score: np.ndarray, valid_np: np.ndarray, adapt
         n = _count_mask_regions(((s >= thr) & v), adapter, min_pixels=max(4, min_pixels // (ds * ds)), max_regions=hi + 5)
         in_range = lo <= n <= hi
         dist = 0 if in_range else (lo - n if n < lo else n - hi)
-        key = (0 if in_range else 1, dist, abs(n - (lo + hi) / 2), -thr)
+        center = (lo + hi) / 2
+        key = (0 if in_range else 1, dist, abs(n - center), 0 if in_range else (1 if n < lo else 2))
         if best_score is None or key < best_score:
             best_score = key
             best_thr = thr
@@ -944,8 +945,14 @@ def _process_chunk_eyes(
             heur_np = heur_np * valid_np.astype(np.float32)[None, ...]
         if cfg.mask_mode == "heuristic" and heur_np is not None:
             comb = heur_np
+        elif cfg.mask_mode == "model":
+            comb = model_mask_np
         elif cfg.mask_mode == "auto" and heur_np is not None:
-            comb = np.maximum(model_mask_np, heur_np * 0.8)
+            # Hybrid: support each other, not blind follow.
+            agree = np.minimum(model_mask_np, heur_np)
+            only_model = np.clip(model_mask_np - heur_np, 0, 1)
+            only_heur = np.clip(heur_np - model_mask_np, 0, 1)
+            comb = np.clip(agree + 0.5 * only_heur + 0.35 * only_model, 0, 1)
         else:
             comb = model_mask_np
 
