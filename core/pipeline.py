@@ -741,19 +741,15 @@ def _component_boxes(mask: np.ndarray, margin_ratio: float = 0.35, margin_min: i
 
 
 def _count_mask_regions(mask_bin: np.ndarray, adapter: Any, min_pixels: int = 16, max_regions: int = 100) -> int:
-    # fast count on small downscaled mask
+    # spherical region count on downscaled mask
     H, W = mask_bin.shape
     ds = max(1, min(8, H // 120 if H > 120 else 1))
-    m = (mask_bin[::ds, ::ds] > 0).astype(np.uint8)
-    if m.max() <= 0:
+    m = (mask_bin[::ds, ::ds] > 0)
+    if not m.any():
         return 0
-    try:
-        import cv2
-        n, _ = cv2.connectedComponents(m, connectivity=8)
-        return max(0, n - 1)
-    except Exception:
-        # fallback simple count
-        return int(m.sum() > 0)
+    dirs = adapter.directions(m.shape[0], m.shape[1])
+    regs = extract_regions_spherical(m.astype(np.float32), dirs, adapter, min_pixels=max(4, min_pixels // max(1, ds * ds)), margin_deg=3.0, max_regions=max_regions)
+    return len(regs)
 
 
 def _select_threshold_for_regions(score: np.ndarray, valid_np: np.ndarray, adapter: Any, *, min_regions: int, max_regions: int, default_thr: float, fixed: bool, min_pixels: int = 16) -> float:
@@ -928,7 +924,6 @@ def _process_chunk_eyes(
 ) -> tuple[np.ndarray, dict[str, Any] | None, dict[str, Any], list[Any]]:
     import torch
     import torch.nn.functional as F
-    import cv2
     from .metrics import seam_error  # local import avoids cycles
 
     t_count, full_h, full_w, _ = frames_u8.shape
