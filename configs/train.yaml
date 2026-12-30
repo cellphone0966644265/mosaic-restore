@@ -20,7 +20,7 @@ model:
 
 generator:
   min_regions: 1             # each chunk samples min_regions..max_regions per eye
-  max_regions: 100            # e.g. [10, 20] for dense near/far mosaic frames
+  max_regions: 10            # e.g. [10, 20] for dense near/far mosaic frames
   zero_prob: 0.10
   margin_deg: 1.5
   feather_deg: 1.0

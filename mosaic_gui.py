@@ -1196,7 +1196,7 @@ class MosaicRestoreGUI:
         self.chunk_var = tk.StringVar(value="2")
         self.tile_var = tk.StringVar(value="32")
         self.thr_var = tk.StringVar(value="0.35")
-        self.infer_regions_var = tk.StringVar(value="100")
+        self.infer_regions_var = tk.StringVar(value="10")
         self.mask_mode_var = tk.StringVar(value="auto")
         self.codec_var = tk.StringVar(value="libx264")
         self.crf_var = tk.StringVar(value="18")
@@ -1346,7 +1346,7 @@ class MosaicRestoreGUI:
         self.tchunk_var = tk.StringVar(value="4")
         self.batch_var = tk.StringVar(value="1")
         self.train_min_regions_var = tk.StringVar(value="1")
-        self.train_max_regions_var = tk.StringVar(value="100")
+        self.train_max_regions_var = tk.StringVar(value="10")
         self.train_max_width_var = tk.StringVar(value="512")
         self.train_lookahead_var = tk.StringVar(value="2")
         self.train_mask_only_var = tk.BooleanVar(value=False)
@@ -1816,7 +1816,7 @@ class MosaicRestoreGUI:
         return f"{s // 60:02d}:{s % 60:02d}"
 
     def _infer_cfg(self) -> dict[str, Any]:
-        max_regions = int(self.infer_regions_var.get().strip() or 100)
+        max_regions = int(self.infer_regions_var.get().strip() or 10)
         if max_regions < 1:
             raise ValueError("Max regions must be a positive integer")
         cfg: dict[str, Any] = {
@@ -1847,7 +1847,7 @@ class MosaicRestoreGUI:
     def _train_overrides(self) -> dict[str, Any]:
         resume = self.resume_var.get().strip()
         min_regions = int(self.train_min_regions_var.get().strip() or 1)
-        max_regions = int(self.train_max_regions_var.get().strip() or 100)
+        max_regions = int(self.train_max_regions_var.get().strip() or 10)
         if min_regions < 1 or max_regions < min_regions:
             raise ValueError("Mosaic regions must satisfy 1 <= min <= max")
         overrides: dict[str, Any] = {
