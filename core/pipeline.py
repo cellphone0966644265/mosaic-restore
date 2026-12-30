@@ -789,7 +789,7 @@ def _select_threshold_for_regions(score: np.ndarray, valid_np: np.ndarray, adapt
 
 
 def _heuristic_mosaic_mask(frame_rgb: np.ndarray, min_area: int = 64, adapter: Any = None) -> np.ndarray:
-    """Spherical mosaic detector: project each eye to S2, scan periodic block cells."""
+    """Spherical mosaic detector: project each eye to S2, then scan by moving on sphere surface."""
     import torch
     dev = torch.device("cuda") if torch.cuda.is_available() else torch.device("cpu")
     img = frame_rgb.astype(np.float32)
@@ -802,43 +802,57 @@ def _heuristic_mosaic_mask(frame_rgb: np.ndarray, min_area: int = 64, adapter: A
         eh, ew = eye.shape[:2]
         hs = min(eh, 540)
         ws = min(ew, 1080)
-        dirs = ad.directions(hs, ws)
+        dirs = ad.directions(hs, ws).astype(np.float64)
         valid = ad.in_domain(dirs)
         eye_t = torch.from_numpy(np.ascontiguousarray(eye.transpose(2,0,1))).unsqueeze(0).to(dev)
         samp, _ = sample_erp_torch(eye_t, dirs, ad, padding_mode="border")
         rgb = samp[0]
         valid_t = torch.as_tensor(valid.astype(np.float32), device=dev).unsqueeze(0)
 
-        lon = torch.as_tensor(np.arctan2(dirs[...,1], dirs[...,0]).astype(np.float32), device=dev)
-        lat = torch.as_tensor(np.arcsin(np.clip(dirs[...,2], -1, 1)).astype(np.float32), device=dev)
+        # local spherical basis at each surface point (move on sphere, not lon/lat from center)
+        n = torch.as_tensor(dirs, device=dev, dtype=torch.float32)
+        up = torch.tensor([0.0, 0.0, 1.0], device=dev, dtype=torch.float32).view(1,1,3)
+        e1 = torch.cross(up.expand_as(n), n, dim=-1)
+        e1_norm = torch.linalg.norm(e1, dim=-1, keepdim=True)
+        small = e1_norm.squeeze(-1) < 1e-5
+        if small.any():
+            up2 = torch.tensor([0.0, 1.0, 0.0], device=dev, dtype=torch.float32).view(1,1,3)
+            e1_alt = torch.cross(up2.expand_as(n), n, dim=-1)
+            e1 = torch.where(small.unsqueeze(-1), e1_alt, e1)
+            e1_norm = torch.linalg.norm(e1, dim=-1, keepdim=True)
+        e1 = e1 / torch.clamp(e1_norm, min=1e-6)
+        e2 = torch.cross(n, e1, dim=-1)
+        e2 = e2 / torch.clamp(torch.linalg.norm(e2, dim=-1, keepdim=True), min=1e-6)
+
         score = torch.zeros((1, hs, ws), dtype=torch.float32, device=dev)
 
-        def sample_at(dlon, dlat):
-            lon2 = lon + dlon
-            lat2 = torch.clamp(lat + dlat, -math.pi/2+1e-4, math.pi/2-1e-4)
-            x2 = torch.cos(lat2)*torch.cos(lon2)
-            y2 = torch.cos(lat2)*torch.sin(lon2)
-            z2 = torch.sin(lat2)
-            dirs_n = torch.stack([x2,y2,z2], dim=-1).detach().cpu().numpy().astype(np.float64)
+        def sample_at_surface(step_e1: float, step_e2: float):
+            # geodesic move on sphere surface: n*cos(r) + t*sin(r)
+            r = math.sqrt(step_e1*step_e1 + step_e2*step_e2)
+            if r < 1e-8:
+                dirs_n = dirs
+            else:
+                t = e1 * (step_e1 / r) + e2 * (step_e2 / r)
+                dn = n * math.cos(r) + t * math.sin(r)
+                dn = dn / torch.clamp(torch.linalg.norm(dn, dim=-1, keepdim=True), min=1e-6)
+                dirs_n = dn.detach().cpu().numpy().astype(np.float64)
             samp_n, valid_n = sample_erp_torch(eye_t, dirs_n, ad, padding_mode="border")
             return samp_n[0], valid_n.to(dev).float().unsqueeze(0)
 
         for cell_deg in (0.8, 1.2, 1.8):
             d = math.radians(cell_deg)
-            cell_lon = torch.floor((lon + math.pi) / d)
-            cell_lat = torch.floor((lat + math.pi/2) / d)
             axis_scores = []
-            for dlon, dlat in [(d, 0.0), (0.0, d)]:
+            for de1, de2 in [(d, 0.0), (0.0, d)]:
                 c0 = rgb
-                c1, v1 = sample_at(dlon, dlat)
-                c2, v2 = sample_at(dlon*2, dlat*2)
-                cm1, vm1 = sample_at(-dlon, -dlat)
+                c1, v1 = sample_at_surface(de1, de2)
+                c2, v2 = sample_at_surface(de1*2, de2*2)
+                cm1, vm1 = sample_at_surface(-de1, -de2)
                 v = v1*v2*vm1
 
-                u0a,_ = sample_at(dlon*0.15, dlat*0.15)
-                u1a,_ = sample_at(dlon+dlon*0.15, dlat+dlat*0.15)
-                u2a,_ = sample_at(dlon*2+dlon*0.15, dlat*2+dlat*0.15)
-                um1a,_ = sample_at(-dlon+dlon*0.15, -dlat+dlat*0.15)
+                u0a,_ = sample_at_surface(de1*0.15, de2*0.15)
+                u1a,_ = sample_at_surface(de1+de1*0.15, de2+de2*0.15)
+                u2a,_ = sample_at_surface(de1*2+de1*0.15, de2*2+de2*0.15)
+                um1a,_ = sample_at_surface(-de1+de1*0.15, -de2+de2*0.15)
                 same0 = 1.0 - torch.clamp(torch.mean(torch.abs(c0-u0a), dim=0, keepdim=True)*25.0,0,1)
                 same1 = 1.0 - torch.clamp(torch.mean(torch.abs(c1-u1a), dim=0, keepdim=True)*25.0,0,1)
                 same2 = 1.0 - torch.clamp(torch.mean(torch.abs(c2-u2a), dim=0, keepdim=True)*25.0,0,1)
@@ -850,6 +864,7 @@ def _heuristic_mosaic_mask(frame_rgb: np.ndarray, min_area: int = 64, adapter: A
                 bm10= torch.clamp(torch.mean(torch.abs(cm1-c0), dim=0, keepdim=True)*14.0,0,1)
                 boundary = (b01*b12*bm10).clamp(0,1)
                 mean_jump = (b01 + b12 + bm10) / 3.0
+                # mosaic: inside-cell uniform, across-cell jumps, periodic on sphere surface
                 s_axis = same * boundary * (mean_jump > 0.13).float() * (same > 0.30).float() * v
                 axis_scores.append(s_axis)
 
