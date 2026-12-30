@@ -947,13 +947,14 @@ def _process_chunk_eyes(
             patch_size = ((patch_size + 7)//8)*8
             dirs_patch = tangent_patch_directions(reg.center, reg.rx*1.35, reg.ry*1.35, patch_size, reg.rotation)
             grid_np, valid_patch = adapter.normalized_coords(dirs_patch)
-            grid = torch.as_tensor(grid_np.astype(np.float32), device=device).unsqueeze(0)
+            grid = torch.as_tensor(grid_np.astype(np.float32), device=device).unsqueeze(0).contiguous()
             valid_t = torch.as_tensor(valid_patch.astype(np.float32), device=device).view(1,1,patch_size,patch_size)
 
             patches = []
             for ti in range(t_count):
                 src = torch.from_numpy(np.ascontiguousarray(orig_eye[ti:ti+1].transpose(0,3,1,2))).to(device)
-                p = F.grid_sample(src, grid, mode="bilinear", padding_mode="border", align_corners=False)
+                with torch.no_grad():
+                    p = F.grid_sample(src, grid, mode="bilinear", padding_mode="border", align_corners=False)
                 patches.append(p)
             patch_seq = torch.cat(patches, dim=0).unsqueeze(0)  # [1,T,3,P,P]
 
@@ -961,7 +962,8 @@ def _process_chunk_eyes(
             m_patches = []
             for ti in range(t_count):
                 m_eq = mask_full[ti:ti+1].unsqueeze(1).to(device)
-                mp = F.grid_sample(m_eq, grid, mode="bilinear", padding_mode="border", align_corners=False)
+                with torch.no_grad():
+                    mp = F.grid_sample(m_eq, grid, mode="bilinear", padding_mode="border", align_corners=False)
                 m_patches.append(mp)
             mask_seq = torch.cat(m_patches, dim=0).unsqueeze(0)  # [1,T,1,P,P]
 

@@ -585,12 +585,13 @@ class Trainer:
         grid_np, _valid_patch = self.adapter.normalized_coords(dirs_patch)
         grid = torch.as_tensor(grid_np.astype(np.float32), device=x.device).unsqueeze(0).contiguous()
 
-        # sample all frames/batch into tangent patch (spherical grid)
+        # sample all frames/batch into tangent patch (spherical grid) on GPU
         def sample_bt(tensor):
             tb, tt = tensor.shape[0], tensor.shape[1]
             bt = tensor.reshape(tb * tt, tensor.shape[2], h, w).contiguous()
             g = grid.expand(tb * tt, -1, -1, -1).contiguous()
-            out = F.grid_sample(bt, g, mode='bilinear', padding_mode='border', align_corners=False)
+            with torch.no_grad():
+                out = F.grid_sample(bt, g, mode='bilinear', padding_mode='border', align_corners=False)
             return out.reshape(tb, tt, tensor.shape[2], patch_size, patch_size)
 
         x = sample_bt(x)
