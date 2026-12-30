@@ -911,12 +911,10 @@ def _process_chunk_eyes(
             mask_full = smoothed
         next_prev_masks.append(mask_full[-1].detach().clone())
 
-        # Heuristic mask fallback/assist (blocky mosaic detector) - works without trained model.
-        use_model = cfg.mask_mode in ("auto","model")
-        use_heur = cfg.mask_mode in ("auto","heuristic")
+        # Heuristic mask fallback/assist (blocky mosaic detector) - spherical tangent patches.
         model_mask_np = mask_full.detach().cpu().numpy().astype(np.float32)
         heur_np = None
-        if use_heur:
+        if cfg.mask_mode in ("auto", "heuristic"):
             heur_np = np.stack([_heuristic_mosaic_mask(orig_eye[ti], adapter=adapter) for ti in range(t_count)], axis=0)
             heur_np = heur_np * valid_np.astype(np.float32)[None, ...]
         if cfg.mask_mode == "heuristic" and heur_np is not None:
@@ -926,36 +924,14 @@ def _process_chunk_eyes(
         else:
             comb = model_mask_np
 
-        expected = int(getattr(cfg, "expected_regions_per_eye", 0) or 0)
-        max_regions = max(1, expected or int(cfg.max_regions or 100))
+        max_regions = max(1, int(cfg.max_regions or 100))
         mask_union = (np.max(comb, axis=0) >= cfg.mask_threshold) & valid_np
-        # if expected count given, keep top-N components by score
-        if expected > 0:
-            mu = (np.max(comb, axis=0) * valid_np.astype(np.float32))
-            m_bin = (mu >= min(cfg.mask_threshold, 0.2)).astype(np.uint8)
-            ncc, lab, st, _ = cv2.connectedComponentsWithStats(m_bin, connectivity=8)
-            if ncc > 1:
-                scored = []
-                for i in range(1, ncc):
-                    area = int(st[i, cv2.CC_STAT_AREA])
-                    if area < cfg.min_region_pixels:
-                        continue
-                    comp = (lab == i)
-                    scored.append((float(mu[comp].mean()), area, i))
-                scored.sort(reverse=True)
-                keep = set([i for _,_,i in scored[:expected]])
-                mask_union = np.isin(lab, list(keep)) & valid_np
-                keep2 = mask_union.astype(np.float32)
-                comb = comb * keep2[None,...]
 
         frame_region_counts = []
         for ti in range(comb.shape[0]):
             m_np = (comb[ti] >= cfg.mask_threshold).astype(np.uint8) & valid_np.astype(np.uint8)
             regs = extract_regions_spherical(m_np, dirs_full, adapter, min_pixels=cfg.min_region_pixels, margin_deg=cfg.margin_deg, max_regions=max_regions)
             frame_region_counts.append(len(regs))
-        stats.setdefault("frame_region_counts", []).extend(frame_region_counts)
-
-        boxes = _component_boxes(mask_union.astype(np.uint8), margin_ratio=0.35, margin_min=12, max_boxes=max_regions, dirs=dirs_full, adapter=adapter)
         eye_idx = len(next_prev_masks) - 1
         stats.setdefault("frame_region_counts", []).extend(frame_region_counts)
         stats.setdefault("eye_region_counts", []).append({"eye": eye_idx, "per_frame": frame_region_counts})
@@ -981,8 +957,12 @@ def _process_chunk_eyes(
         boxes = _merge_nearby_boxes(boxes, gap=max(16, min(h,w)//40))
         print(f"[infer] eye={eye_idx} mosaic_regions/frame={frame_region_counts} clusters={len(boxes)}", flush=True)
         # 3) Process each cluster bbox once (variable size, no fixed tile). One pass per cluster.
+        boxes = _component_boxes(mask_union.astype(np.uint8), margin_ratio=0.35, margin_min=12, max_boxes=max_regions, dirs=dirs_full, adapter=adapter)
+        stats.setdefault("eye_region_counts", []).append({"eye": len(next_prev_masks)-1, "per_frame": frame_region_counts})
+        print(f"[infer] eye={len(next_prev_masks)-1} mosaic_regions/frame={frame_region_counts} clusters={len(_merge_nearby_boxes(boxes, gap=max(16, min(h,w)//40)))}", flush=True)
         stats["mask_pixels"] += int(mask_union.sum())
         stats["regions"] += int(max(frame_region_counts) if frame_region_counts else 0)
+        boxes = _merge_nearby_boxes(boxes, gap=max(16, min(h,w)//40))
         for (x0,y0,x1,y1) in boxes:
             bh, bw = y1-y0, x1-x0
             roi = orig_eye[:, y0:y1, x0:x1, :].copy()
