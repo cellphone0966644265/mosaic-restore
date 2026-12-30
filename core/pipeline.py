@@ -741,13 +741,19 @@ def _component_boxes(mask: np.ndarray, margin_ratio: float = 0.35, margin_min: i
 
 
 def _count_mask_regions(mask_bin: np.ndarray, adapter: Any, min_pixels: int = 16, max_regions: int = 100) -> int:
-    # downscale for speed
-    H,W = mask_bin.shape
-    ds = max(1, min(4, H//120 if H>120 else 1))
-    m = mask_bin[::ds, ::ds]
-    dirs = adapter.directions(m.shape[0], m.shape[1])
-    regs = extract_regions_spherical(m.astype(np.uint8), dirs, adapter, min_pixels=max(4, min_pixels//(ds*ds)), margin_deg=4.0, max_regions=max_regions)
-    return len(regs)
+    # fast count on small downscaled mask
+    H, W = mask_bin.shape
+    ds = max(1, min(8, H // 120 if H > 120 else 1))
+    m = (mask_bin[::ds, ::ds] > 0).astype(np.uint8)
+    if m.max() <= 0:
+        return 0
+    try:
+        import cv2
+        n, _ = cv2.connectedComponents(m, connectivity=8)
+        return max(0, n - 1)
+    except Exception:
+        # fallback simple count
+        return int(m.sum() > 0)
 
 
 def _select_threshold_for_regions(score: np.ndarray, valid_np: np.ndarray, adapter: Any, *, min_regions: int, max_regions: int, default_thr: float, fixed: bool, min_pixels: int = 16) -> float:
@@ -755,20 +761,20 @@ def _select_threshold_for_regions(score: np.ndarray, valid_np: np.ndarray, adapt
         return float(default_thr)
     lo = max(1, int(min_regions))
     hi = max(lo, int(max_regions))
+    # downsample for speed
+    ds = max(1, min(8, score.shape[0] // 120 if score.shape[0] > 120 else 1))
+    s = score[::ds, ::ds]
+    v = valid_np[::ds, ::ds]
     best_thr = float(default_thr)
     best_score = None
-    for thr in [0.55, 0.5, 0.45, 0.42, 0.4, 0.38, 0.35, 0.32, 0.3, 0.25, 0.2, 0.15]:
-        n = _count_mask_regions(((score >= thr) & valid_np), adapter, min_pixels=min_pixels, max_regions=hi+5)
-        # score: prefer in range, then closest to middle, then higher threshold
+    for thr in [0.5, 0.45, 0.42, 0.4, 0.38, 0.35, 0.3, 0.25, 0.2]:
+        n = _count_mask_regions(((s >= thr) & v), adapter, min_pixels=max(4, min_pixels // (ds * ds)), max_regions=hi + 5)
         in_range = lo <= n <= hi
         dist = 0 if in_range else (lo - n if n < lo else n - hi)
-        key = (0 if in_range else 1, dist, -thr)
+        key = (0 if in_range else 1, dist, abs(n - (lo + hi) / 2), -thr)
         if best_score is None or key < best_score:
             best_score = key
             best_thr = thr
-            if in_range:
-                # keep searching but prefer higher thr in range
-                pass
     return float(best_thr)
 
 
