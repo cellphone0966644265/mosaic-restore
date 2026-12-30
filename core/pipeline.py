@@ -772,7 +772,7 @@ def _select_threshold_for_regions(score: np.ndarray, valid_np: np.ndarray, adapt
         return m
     best_thr = float(default_thr)
     best_score = None
-    for thr in [0.5, 0.45, 0.42, 0.4, 0.38, 0.35, 0.3, 0.25, 0.2, 0.15, 0.1, 0.08, 0.05]:
+    for thr in [0.5,0.45,0.4,0.35,0.3,0.25,0.22,0.2,0.18,0.16,0.15,0.12,0.1,0.08,0.05]:
         mask = (s >= thr) & v
         nL = _count_mask_regions(mask[:, :mid], adapter, min_pixels=max(4, min_pixels // (ds * ds)), max_regions=hi + 10)
         nR = _count_mask_regions(mask[:, mid:], adapter, min_pixels=max(4, min_pixels // (ds * ds)), max_regions=hi + 10)
@@ -850,7 +850,7 @@ def _heuristic_mosaic_mask(frame_rgb: np.ndarray, min_area: int = 64, adapter: A
                 bm10= torch.clamp(torch.mean(torch.abs(cm1-c0), dim=0, keepdim=True)*14.0,0,1)
                 boundary = (b01*b12*bm10).clamp(0,1)
                 mean_jump = (b01 + b12 + bm10) / 3.0
-                s_axis = same * boundary * (mean_jump > 0.12).float() * v
+                s_axis = same * boundary * (mean_jump > 0.13).float() * (same > 0.30).float() * v
                 axis_scores.append(s_axis)
 
             s = torch.sqrt(torch.clamp(axis_scores[0]*axis_scores[1], 0, 1)) * valid_t
