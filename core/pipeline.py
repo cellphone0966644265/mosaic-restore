@@ -800,8 +800,19 @@ def _heuristic_mosaic_mask(frame_rgb: np.ndarray, min_area: int = 64, adapter: A
     out_eyes = []
     for eye in eyes:
         eh, ew = eye.shape[:2]
-        hs = min(eh, 540)
-        ws = min(ew, 1080)
+        # scan over sphere surface in parallel on GPU: split hemisphere by lat/lon grid sized by hardware
+        hs = min(eh, 720)
+        ws = min(ew, 1440)
+        if torch.cuda.is_available():
+            try:
+                free = int(torch.cuda.mem_get_info()[0])
+                # ~3-4GB free -> keep 720x1440, less -> smaller grid
+                if free < 2 * 1024**3:
+                    hs, ws = min(eh, 360), min(ew, 720)
+                elif free < 4 * 1024**3:
+                    hs, ws = min(eh, 540), min(ew, 1080)
+            except Exception:
+                pass
         dirs = ad.directions(hs, ws).astype(np.float64)
         valid = ad.in_domain(dirs)
         eye_t = torch.from_numpy(np.ascontiguousarray(eye.transpose(2,0,1))).unsqueeze(0).to(dev)
