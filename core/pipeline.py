@@ -750,15 +750,15 @@ def _heuristic_mosaic_mask(frame_rgb: np.ndarray, min_area: int = 64, adapter: A
     weight = np.zeros((h, w), dtype=np.float32)
     ad = adapter or default_adapter
     # spherical grid of tangent patch centers
-    lat_steps = max(4, h // 64)
-    lon_steps = max(8, w // 64)
+    lat_steps = max(6, h // 96)
+    lon_steps = max(12, w // 96)
     lats = np.linspace(-math.pi/2*0.95, math.pi/2*0.95, lat_steps)
     lons = np.linspace(-math.pi*0.95, math.pi*0.95, lon_steps)
     for lat in lats:
         for lon in lons:
             center = np.array([math.cos(lat)*math.cos(lon), math.cos(lat)*math.sin(lon), math.sin(lat)], dtype=np.float64)
             try:
-                dirs = tangent_patch_directions(center, rx=math.radians(12), ry=math.radians(12), size=96, roll=0.0)
+                dirs = tangent_patch_directions(center, rx=math.radians(12), ry=math.radians(12), size=96, rotation=0.0)
             except Exception:
                 continue
             patch_t, valid = sample_erp_torch(
@@ -799,10 +799,8 @@ def _heuristic_mosaic_mask(frame_rgb: np.ndarray, min_area: int = 64, adapter: A
     out = np.zeros((h,w), dtype=np.float32)
     nz = weight > 0
     out[nz] = score[nz] / weight[nz]
-    # no 2D post-smoothing; score already accumulated in spherical patch space
-    mx = float(out.max())
-    if mx > 1e-6:
-        out = out / mx
+    # keep absolute score (no normalize-to-max); threshold decides mask
+    out = np.clip(out, 0.0, 1.0)
     return out
 
 
