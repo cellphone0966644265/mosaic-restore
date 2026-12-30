@@ -780,68 +780,75 @@ def _select_threshold_for_regions(score: np.ndarray, valid_np: np.ndarray, adapt
 
 
 def _heuristic_mosaic_mask(frame_rgb: np.ndarray, min_area: int = 64, adapter: Any = None) -> np.ndarray:
-    """Spherical-space square pixelation detector on tangent patches (GPU when available)."""
+    """Spherical mosaic detector: project to sphere, scan on spherical angular cells."""
     import torch
-    import torch.nn.functional as F
     dev = torch.device("cuda") if torch.cuda.is_available() else torch.device("cpu")
     img = frame_rgb.astype(np.float32)
     if img.max() > 1.5:
         img = img / 255.0
     h, w = img.shape[:2]
-    score = torch.zeros((h, w), dtype=torch.float32, device=dev)
-    weight = torch.zeros((h, w), dtype=torch.float32, device=dev)
     ad = adapter or default_adapter
+    # 1) project to spherical grid (directions on S2)
+    hs = min(h, 540)
+    ws = min(w, 1080)
+    dirs = ad.directions(hs, ws)  # [hs,ws,3] on sphere
+    valid = ad.in_domain(dirs)
     img_t = torch.from_numpy(np.ascontiguousarray(img.transpose(2,0,1))).unsqueeze(0).to(dev)
-    lat_steps = max(6, h // 96)
-    lon_steps = max(12, w // 96)
-    lats = np.linspace(-math.pi/2*0.95, math.pi/2*0.95, lat_steps)
-    lons = np.linspace(-math.pi*0.95, math.pi*0.95, lon_steps)
-    for lat in lats:
-        for lon in lons:
-            center = np.array([math.cos(lat)*math.cos(lon), math.cos(lat)*math.sin(lon), math.sin(lat)], dtype=np.float64)
-            try:
-                dirs = tangent_patch_directions(center, rx=math.radians(12), ry=math.radians(12), size=96, rotation=0.0)
-            except Exception:
-                continue
-            patch_t, valid = sample_erp_torch(img_t, dirs, ad, padding_mode="border")
-            patch = patch_t[0]  # [3,P,P]
-            valid_t = valid.to(dev).float()
-            if float(valid_t.mean()) < 0.2:
-                continue
-            gray = (0.299*patch[0] + 0.587*patch[1] + 0.114*patch[2]).unsqueeze(0).unsqueeze(0)
-            s_patch = torch.zeros_like(gray)
-            P = gray.shape[-1]
-            for bs in (6, 8, 12, 16, 24):
-                g = max(1, P//bs)
-                small = F.interpolate(gray, size=(g,g), mode='bilinear', align_corners=False)
-                up = F.interpolate(small, size=(P,P), mode='nearest')
-                diff = torch.abs(gray - up)
-                k = bs if bs%2==1 else bs+1
-                pad = k//2
-                flat = 1.0 - torch.clamp(F.avg_pool2d(diff, kernel_size=k, stride=1, padding=pad) * 20.0, 0, 1)
-                gx = torch.abs(up[:, :, :, 2:] - up[:, :, :, :-2])
-                gy = torch.abs(up[:, :, 2:, :] - up[:, :, :-2, :])
-                gx = F.pad(gx, (1,1,0,0)); gy = F.pad(gy, (0,0,1,1))
-                grid_e = F.avg_pool2d(torch.clamp((gx+gy)*6.0,0,1), kernel_size=7, stride=1, padding=3)
-                s_patch = torch.maximum(s_patch, flat * (0.4 + 0.6*grid_e))
-            s_patch = (s_patch[0,0] * valid_t).clamp(0,1)
-            try:
-                grid_np, v2 = ad.normalized_coords(dirs)
-                xs = ((grid_np[...,0] + 1) * 0.5 * (w-1)).astype(np.int32)
-                ys = ((grid_np[...,1] + 1) * 0.5 * (h-1)).astype(np.int32)
-                ok = v2 & (xs>=0)&(xs<w)&(ys>=0)&(ys<h)
-                ys_t = torch.as_tensor(ys[ok], device=dev, dtype=torch.long)
-                xs_t = torch.as_tensor(xs[ok], device=dev, dtype=torch.long)
-                vals = torch.as_tensor(s_patch.detach().cpu().numpy()[ok], device=dev, dtype=torch.float32)
-                score.index_put_((ys_t, xs_t), vals, accumulate=True)
-                weight.index_put_((ys_t, xs_t), torch.ones_like(vals), accumulate=True)
-            except Exception:
-                continue
-    out = torch.zeros((h,w), dtype=torch.float32, device=dev)
-    nz = weight > 0
-    out[nz] = score[nz] / weight[nz]
-    out = out.clamp(0.0, 1.0)
-    return out.detach().cpu().numpy().astype(np.float32)
+    samp, valid_s = sample_erp_torch(img_t, dirs, ad, padding_mode="border")
+    rgb = samp[0]  # [3,hs,ws]
+    valid_t = torch.as_tensor(valid.astype(np.float32), device=dev).unsqueeze(0)
+
+    # spherical coordinates
+    lon = torch.as_tensor(np.arctan2(dirs[...,1], dirs[...,0]).astype(np.float32), device=dev)
+    lat = torch.as_tensor(np.arcsin(np.clip(dirs[...,2], -1, 1)).astype(np.float32), device=dev)
+
+    score = torch.zeros((1, hs, ws), dtype=torch.float32, device=dev)
+    # scan multiple angular cell sizes on sphere
+    for cell_deg in (1.0, 1.5, 2.0, 3.0):
+        d = math.radians(cell_deg)
+        # spherical cell ids (angular bins on S2)
+        cell_lon = torch.floor((lon + math.pi) / d)
+        cell_lat = torch.floor((lat + math.pi/2) / d)
+        # compute per-cell mean using unfold-like neighbor comparison on spherical grid
+        # sample local neighborhood by angular offsets on sphere
+        # use small spherical shifts
+        offsets = [(-d*0.25,0),(d*0.25,0),(0,-d*0.25),(0,d*0.25)]
+        same = torch.zeros((1,hs,ws), dtype=torch.float32, device=dev)
+        diff_n = torch.zeros((1,hs,ws), dtype=torch.float32, device=dev)
+        for dlon,dlat in offsets:
+            lon2 = lon + dlon
+            lat2 = torch.clamp(lat + dlat, -math.pi/2+1e-4, math.pi/2-1e-4)
+            # neighbor direction on sphere
+            x2 = torch.cos(lat2)*torch.cos(lon2)
+            y2 = torch.cos(lat2)*torch.sin(lon2)
+            z2 = torch.sin(lat2)
+            dirs_n = torch.stack([x2,y2,z2], dim=-1).detach().cpu().numpy().astype(np.float64)
+            samp_n, valid_n = sample_erp_torch(img_t, dirs_n, ad, padding_mode="border")
+            rgb_n = samp_n[0]
+            v_n = valid_n.to(dev).float().unsqueeze(0)
+            color_diff = torch.mean(torch.abs(rgb - rgb_n), dim=0, keepdim=True)
+            # same cell?
+            cell_lon_n = torch.floor((lon2 + math.pi) / d)
+            cell_lat_n = torch.floor((lat2 + math.pi/2) / d)
+            same_cell = ((cell_lon_n == cell_lon) & (cell_lat_n == cell_lat)).float().unsqueeze(0)
+            diff_cell = 1.0 - same_cell
+            same = same + (1.0 - torch.clamp(color_diff*12.0,0,1)) * same_cell * v_n
+            diff_n = diff_n + torch.clamp(color_diff*8.0,0,1) * diff_cell * v_n
+        # normalize
+        same = same / 4.0
+        diff_n = diff_n / 4.0
+        # mosaic on sphere: uniform inside spherical cell + boundary jump across cell edge
+        gate = (same > 0.55).float() * (diff_n > 0.05).float()
+        s = gate * same * torch.clamp(diff_n * 3.0, 0, 1) * valid_t
+        score = torch.maximum(score, s)
+
+    out_s = score[0].clamp(0,1)
+    # project score back to original resolution on sphere
+    out_t = out_s.unsqueeze(0).unsqueeze(0)
+    out_up = torch.nn.functional.interpolate(out_t, size=(h,w), mode='bilinear', align_corners=False)[0,0]
+    valid_full = torch.as_tensor(ad.in_domain(ad.directions(h, w)).astype(np.float32), device=dev)
+    out_up = (out_up * valid_full).clamp(0,1)
+    return out_up.detach().cpu().numpy().astype(np.float32)
 
 
 def _merge_nearby_boxes(boxes: list[tuple[int,int,int,int]], gap: int = 24) -> list[tuple[int,int,int,int]]:
