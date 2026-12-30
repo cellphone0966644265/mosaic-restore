@@ -1347,6 +1347,7 @@ class MosaicRestoreGUI:
         self.batch_var = tk.StringVar(value="1")
         self.train_min_regions_var = tk.StringVar(value="1")
         self.train_max_regions_var = tk.StringVar(value="10")
+        self.train_thresh_var = tk.StringVar(value="0.40")
         self.train_max_width_var = tk.StringVar(value="0")
         self.train_lookahead_var = tk.StringVar(value="2")
         self.train_mask_only_var = tk.BooleanVar(value=False)
@@ -1404,6 +1405,11 @@ class MosaicRestoreGUI:
             inner, r, "Mosaic regions",
             lambda f: PrefixedEntry(f, "MIN", self.train_min_regions_var, bg=SURFACE, width=3),
             lambda f: PrefixedEntry(f, "MAX", self.train_max_regions_var, bg=SURFACE, width=3),
+        ); r += 1
+        self._fields2(
+            inner, r, "Mask threshold",
+            lambda f: PrefixedEntry(f, "THR", self.train_thresh_var, bg=SURFACE, width=4),
+            lambda f: tk.Label(f, text="censored detect", bg=SURFACE, fg=FG_SOFT, font=F_SMALL),
         ); r += 1
         self._fields2(
             inner, r, "LR / Precision",
@@ -1861,6 +1867,7 @@ class MosaicRestoreGUI:
             "train.steps_per_epoch": parse_steps_per_epoch(self.spe_var.get()),
             "train.lr": float(self.lr_var.get().strip() or 2e-4),
             "train.precision": self.tprec_var.get().strip() or "fp32",
+            "train.mask_threshold": float(self.train_thresh_var.get().strip() or 0.40),
             "train.checkpoint_dir": self.ckpt_dir_var.get().strip(),
             "train.resume": resume or None,
             # The installed app dir (/opt/mosaic-restore) is root-owned and

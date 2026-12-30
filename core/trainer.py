@@ -621,8 +621,9 @@ class Trainer:
                     m = _heuristic_mosaic_mask(frames_clean[bi, ti], adapter=self.adapter)
                     masks.append(m)
                     # count per eye
+                    thr = float(self.cfg.get("train", {}).get("mask_threshold", 0.4))
                     eye_counts = []
-                    full = (m > 0.5).astype(np.uint8)
+                    full = (m > thr).astype(np.uint8)
                     # split by adapter eye layout
                     mid = w // 2
                     for eidx, sl in enumerate([slice(0, mid), slice(mid, w)]):
@@ -676,8 +677,9 @@ class Trainer:
         # region counts for activity (target vs model prediction)
         try:
             with torch.no_grad():
-                pred = (torch.sigmoid(out["mask_logits"][:, :, 0]).detach().cpu().numpy() > 0.5)
-                tgt = (mask[:, :, 0].detach().cpu().numpy() > 0.5)
+                thr = float(self.cfg.get("train", {}).get("mask_threshold", 0.4))
+                pred = (torch.sigmoid(out["mask_logits"][:, :, 0]).detach().cpu().numpy() > thr)
+                tgt = (mask[:, :, 0].detach().cpu().numpy() > thr)
                 def _count_eyes(m4):
                     b,t,h,w = m4.shape
                     # take last frame of first batch
