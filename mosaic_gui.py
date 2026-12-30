@@ -1347,7 +1347,7 @@ class MosaicRestoreGUI:
         self.batch_var = tk.StringVar(value="1")
         self.train_min_regions_var = tk.StringVar(value="1")
         self.train_max_regions_var = tk.StringVar(value="10")
-        self.train_max_width_var = tk.StringVar(value="512")
+        self.train_max_width_var = tk.StringVar(value="0")
         self.train_lookahead_var = tk.StringVar(value="2")
         self.train_mask_only_var = tk.BooleanVar(value=False)
         self.train_source_type_var = tk.StringVar(value="clean")

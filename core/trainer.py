@@ -411,24 +411,18 @@ class Trainer:
             self.scaler = torch.amp.GradScaler("cuda", enabled=True)
 
         dcfg = cfg.get("data", {})
-        max_width_raw = dcfg.get("max_width", 768)
+        max_width_raw = dcfg.get("max_width", None)
         max_width = int(max_width_raw) if max_width_raw else None
-        model_mode = str(cfg.get("model", {}).get("mode", "fast_restorer"))
+        # Không downscale toàn frame (mất mosaic). VRAM được bảo vệ bằng crop patch spherical.
         is_gfx1103 = False
-        if self.device == "cuda":
-            try:
-                import torch
+        try:
+            import torch
+            if torch.cuda.is_available():
                 name = (torch.cuda.get_device_name(0) or "").lower()
-                arch = str(getattr(torch.cuda.get_device_properties(0), "gcnArchName", "") or "").lower()
+                arch = str(getattr(torch.cuda.get_device_properties(0), "gcnArchName", "")).lower()
                 is_gfx1103 = ("gfx1103" in name) or ("gfx1103" in arch)
-            except Exception:
-                is_gfx1103 = False
-        if max_width is not None and model_mode == "hq_inpaint":
-            # hq_inpaint uses more channels; keep peak VRAM within 8 GB gfx1103.
-            max_width = min(max_width, 640)
-        if max_width is not None and is_gfx1103:
-            # gfx1103 (iGPU, shared memory) is prone to GPU faults under heavy load.
-            max_width = min(max_width, 512)
+        except Exception:
+            is_gfx1103 = False
         self._is_gfx1103 = is_gfx1103
         chunk_size_cfg = int(dcfg.get("chunk_size", 4))
         # Keep model chunk_size (temporal context) intact; limit RAM lookahead instead.
@@ -555,6 +549,7 @@ class Trainer:
 
     def _collate_batch(self, indices: list[int]) -> np.ndarray:
         items = [self.dataset.sample(i)["frames"] for i in indices]
+        self._last_batch_indices = list(indices)
         batch = np.stack(items, axis=0)
         if batch.dtype != np.float32:
             batch = batch.astype(np.float32)
@@ -615,20 +610,41 @@ class Trainer:
 
         if self.source_type == "censored" and self.mask_only:
             # Censored input: no clean target. Use heuristic square-mosaic mask as target.
-            from core.pipeline import _heuristic_mosaic_mask
+            from core.pipeline import _heuristic_mosaic_mask, extract_regions_spherical
             x = torch.from_numpy(np.ascontiguousarray(frames_clean.transpose(0, 1, 4, 2, 3))).to(self.device)
             y = x.detach()
             masks = []
-            for bi in range(frames_clean.shape[0]):
-                for ti in range(frames_clean.shape[1]):
+            per_eye_counts = []
+            bsz, tlen, h, w, _ = frames_clean.shape
+            for bi in range(bsz):
+                for ti in range(tlen):
                     m = _heuristic_mosaic_mask(frames_clean[bi, ti], adapter=self.adapter)
                     masks.append(m)
-            mask_np = np.stack(masks, axis=0).reshape(frames_clean.shape[0], frames_clean.shape[1], 1, frames_clean.shape[2], frames_clean.shape[3])
+                    # count per eye
+                    eye_counts = []
+                    full = (m > 0.5).astype(np.uint8)
+                    # split by adapter eye layout
+                    mid = w // 2
+                    for eidx, sl in enumerate([slice(0, mid), slice(mid, w)]):
+                        em = full[:, sl]
+                        if em.max() <= 0:
+                            eye_counts.append(0)
+                        else:
+                            # use connected components count via BFS
+                            from core.pipeline import _components_with_wrap
+                            labels, n = _components_with_wrap(em.astype(bool), wrap_lon=False)
+                            eye_counts.append(max(0, n-1))
+                    per_eye_counts.append(eye_counts)
+            mask_np = np.stack(masks, axis=0).reshape(bsz, tlen, 1, h, w)
             mask = torch.from_numpy(mask_np.astype(np.float32)).to(self.device)
-            bsz, tlen, _, h, w = x.shape
+            self._last_target_eye_counts = per_eye_counts
+            if float(mask_np.sum()) <= 0.0:
+                self._log(f"WARNING: censored mask heuristic found 0 mosaic pixels (target_regions_per_eye={per_eye_counts}). Check max_width/resolution or mosaic visibility.")
+            else:
+                self._log(f"censored target mask: regions_per_eye={per_eye_counts} mask_pixels={int((mask_np>0.5).sum())}")
             sw = self._seam_tensor(h, w)
             x, y, mask, sw = self._focus_crop(x, y, mask, sw)
-            return x, y, mask, sw, {"corrupted": frames_clean, "target": frames_clean, "mask": mask.detach().cpu().numpy(), "meta": {"pseudo": False, "mask_source": "heuristic"}}
+            return x, y, mask, sw, {"corrupted": frames_clean, "target": frames_clean, "mask": mask.detach().cpu().numpy(), "meta": {"pseudo": False, "mask_source": "heuristic", "target_regions_per_eye": per_eye_counts}}
         synth = synthesize_chunk_batch(frames_clean, self.adapter, generator)
         x = torch.from_numpy(np.ascontiguousarray(synth["corrupted"].transpose(0, 1, 4, 2, 3))).to(self.device)
         y = torch.from_numpy(np.ascontiguousarray(synth["target"].transpose(0, 1, 4, 2, 3))).to(self.device)
@@ -657,6 +673,27 @@ class Trainer:
             out = self.model(x)
             losses = self.loss_fn(out["restored"], y, out["mask_logits"], mask, weight=sw)
             total = losses["total"]
+        # region counts for activity (target vs model prediction)
+        try:
+            with torch.no_grad():
+                pred = (torch.sigmoid(out["mask_logits"][:, :, 0]).detach().cpu().numpy() > 0.5)
+                tgt = (mask[:, :, 0].detach().cpu().numpy() > 0.5)
+                def _count_eyes(m4):
+                    b,t,h,w = m4.shape
+                    # take last frame of first batch
+                    mm = m4[0, -1]
+                    mid = w // 2
+                    from core.pipeline import _components_with_wrap
+                    c=[]
+                    for sl in [slice(0,mid), slice(mid,w)]:
+                        em = mm[:, sl].astype(bool)
+                        if em.max() <= 0: c.append(0)
+                        else:
+                            _, n = _components_with_wrap(em, wrap_lon=False); c.append(max(0,n-1))
+                    return c
+                self._last_mask_regions = {"target_per_eye": _count_eyes(tgt), "model_per_eye": _count_eyes(pred)}
+        except Exception:
+            self._last_mask_regions = None
         if self.scaler is not None:
             self.scaler.scale(total).backward()
             self.scaler.unscale_(self.optimizer)
@@ -832,10 +869,14 @@ class Trainer:
                 eta = remaining / max(steps_per_sec, 1e-6)
                 pct = 100.0 * self.global_step / max(1, total_steps)
                 lr_now = self.optimizer.param_groups[0]["lr"]
+                reg = getattr(self, '_last_mask_regions', None)
+                reg_s = ''
+                if reg:
+                    reg_s = f" regions target(L/R)={reg.get('target_per_eye')} model(L/R)={reg.get('model_per_eye')}"
                 msg = (
                     f"epoch {epoch + 1}/{epochs} step {self.global_step}/{total_steps} ({pct:5.1f}%) "
                     f"loss={losses['total']:.4f} charb={losses['charbonnier']:.4f} mask={losses['mask']:.4f} "
-                    f"lr={lr_now:.2e} t={step_time * 1000:.0f}ms chunk={used_t} ETA {eta/60:.1f}m"
+                    f"lr={lr_now:.2e} t={step_time * 1000:.0f}ms chunk={used_t} ETA {eta/60:.1f}m{reg_s}"
                 )
                 self._log(msg)
                 if self.progress_cb:
