@@ -761,18 +761,27 @@ def _select_threshold_for_regions(score: np.ndarray, valid_np: np.ndarray, adapt
         return float(default_thr)
     lo = max(1, int(min_regions))
     hi = max(lo, int(max_regions))
-    # downsample for speed
     ds = max(1, min(8, score.shape[0] // 120 if score.shape[0] > 120 else 1))
     s = score[::ds, ::ds]
     v = valid_np[::ds, ::ds]
+    h2, w2 = s.shape
+    mid = w2 // 2
+    # evaluate per-eye balance (SBS: left/right should be similar)
+    def count_eye(sl):
+        m = ((s[:, sl] >= 0) & v[:, sl])  # placeholder shape
+        return m
     best_thr = float(default_thr)
     best_score = None
-    for thr in [0.5, 0.45, 0.42, 0.4, 0.38, 0.35, 0.3, 0.25, 0.2]:
-        n = _count_mask_regions(((s >= thr) & v), adapter, min_pixels=max(4, min_pixels // (ds * ds)), max_regions=hi + 5)
-        in_range = lo <= n <= hi
-        dist = 0 if in_range else (lo - n if n < lo else n - hi)
+    for thr in [0.5, 0.45, 0.42, 0.4, 0.38, 0.35, 0.3, 0.25, 0.2, 0.15, 0.1, 0.08, 0.05]:
+        mask = (s >= thr) & v
+        nL = _count_mask_regions(mask[:, :mid], adapter, min_pixels=max(4, min_pixels // (ds * ds)), max_regions=hi + 10)
+        nR = _count_mask_regions(mask[:, mid:], adapter, min_pixels=max(4, min_pixels // (ds * ds)), max_regions=hi + 10)
+        n = max(nL, nR)
+        in_range = (lo <= nL <= hi) and (lo <= nR <= hi)
+        dist = (0 if lo <= nL <= hi else min(abs(nL-lo), abs(nL-hi))) + (0 if lo <= nR <= hi else min(abs(nR-lo), abs(nR-hi)))
+        imbalance = abs(nL - nR)
         center = (lo + hi) / 2
-        key = (0 if in_range else 1, dist, abs(n - center), 0 if in_range else (1 if n < lo else 2))
+        key = (0 if in_range else 1, dist, imbalance, abs(((nL+nR)/2) - center), -thr)
         if best_score is None or key < best_score:
             best_score = key
             best_thr = thr
