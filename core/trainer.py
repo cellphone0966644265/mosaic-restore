@@ -605,23 +605,21 @@ class Trainer:
         import torch
 
         if self.source_type == "censored" and self.mask_only:
-            # Censored input: no clean target. Use model prediction as pseudo-mask target.
+            # Censored input: no clean target. Use heuristic square-mosaic mask as target.
+            from core.pipeline import _heuristic_mosaic_mask
             x = torch.from_numpy(np.ascontiguousarray(frames_clean.transpose(0, 1, 4, 2, 3))).to(self.device)
             y = x.detach()
-            self.model.eval()
-            with torch.no_grad():
-                with self._autocast():
-                    pred = self.model(x)
-                    logits = pred["mask_logits"] if isinstance(pred, dict) else pred
-                    if logits.shape[2] == 2:
-                        logits = logits[:, :, 0:1]
-                    pseudo = (torch.sigmoid(logits.float()) > 0.5).float()
-            self.model.train()
-            mask = pseudo
-            b, t, _, h, w = x.shape
+            masks = []
+            for bi in range(frames_clean.shape[0]):
+                for ti in range(frames_clean.shape[1]):
+                    m = _heuristic_mosaic_mask(frames_clean[bi, ti], adapter=self.adapter)
+                    masks.append(m)
+            mask_np = np.stack(masks, axis=0).reshape(frames_clean.shape[0], frames_clean.shape[1], 1, frames_clean.shape[2], frames_clean.shape[3])
+            mask = torch.from_numpy(mask_np.astype(np.float32)).to(self.device)
+            bsz, tlen, _, h, w = x.shape
             sw = self._seam_tensor(h, w)
             x, y, mask, sw = self._focus_crop(x, y, mask, sw)
-            return x, y, mask, sw, {"corrupted": frames_clean, "target": frames_clean, "mask": mask.detach().cpu().numpy(), "meta": {"pseudo": True}}
+            return x, y, mask, sw, {"corrupted": frames_clean, "target": frames_clean, "mask": mask.detach().cpu().numpy(), "meta": {"pseudo": False, "mask_source": "heuristic"}}
         synth = synthesize_chunk_batch(frames_clean, self.adapter, generator)
         x = torch.from_numpy(np.ascontiguousarray(synth["corrupted"].transpose(0, 1, 4, 2, 3))).to(self.device)
         y = torch.from_numpy(np.ascontiguousarray(synth["target"].transpose(0, 1, 4, 2, 3))).to(self.device)

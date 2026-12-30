@@ -18,5 +18,7 @@ infer:
   # height: null
   # fps: null
   min_region_pixels: 16
-  max_regions: 20          # max mosaic regions to refine per frame
+  max_regions: 100
+mask_mode: auto
+expected_regions_per_eye: 0          # max mosaic regions to refine per frame
   save_preview: null        # prefix path to save 4-panel preview PNGs

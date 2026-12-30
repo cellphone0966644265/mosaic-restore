@@ -1196,7 +1196,8 @@ class MosaicRestoreGUI:
         self.chunk_var = tk.StringVar(value="2")
         self.tile_var = tk.StringVar(value="32")
         self.thr_var = tk.StringVar(value="0.35")
-        self.infer_regions_var = tk.StringVar(value="20")
+        self.infer_regions_var = tk.StringVar(value="100")
+        self.mask_mode_var = tk.StringVar(value="auto")
         self.codec_var = tk.StringVar(value="libx264")
         self.crf_var = tk.StringVar(value="18")
         self.save_prev_var = tk.BooleanVar(value=True)
@@ -1228,6 +1229,11 @@ class MosaicRestoreGUI:
             inner, r, "Thr / Regions",
             lambda f: PrefixedEntry(f, "THR", self.thr_var, bg=SURFACE, width=3),
             lambda f: PrefixedEntry(f, "MAX", self.infer_regions_var, bg=SURFACE, width=3),
+        ); r += 1
+        self._fields2(
+            inner, r, "Mask mode",
+            lambda f: self._combo(f, self.mask_mode_var, ["auto", "model", "heuristic"]),
+            lambda f: tk.Label(f, text="(dò ô vuông pixelate)", bg=SURFACE, fg=FG_SOFT, font=F_SMALL),
         ); r += 1
 
         self._fields2(
@@ -1340,7 +1346,7 @@ class MosaicRestoreGUI:
         self.tchunk_var = tk.StringVar(value="4")
         self.batch_var = tk.StringVar(value="1")
         self.train_min_regions_var = tk.StringVar(value="1")
-        self.train_max_regions_var = tk.StringVar(value="20")
+        self.train_max_regions_var = tk.StringVar(value="100")
         self.train_max_width_var = tk.StringVar(value="512")
         self.train_lookahead_var = tk.StringVar(value="2")
         self.train_mask_only_var = tk.BooleanVar(value=False)
@@ -1389,9 +1395,9 @@ class MosaicRestoreGUI:
             lambda f: PrefixedEntry(f, "K", self.train_lookahead_var, bg=SURFACE, width=3),
         ); r += 1
         self._fields2(
-            inner, r, "Source / Mask only",
+            inner, r, "Source",
             lambda f: self._combo(f, self.train_source_type_var, ["clean", "censored"]),
-            lambda f: tk.Checkbutton(f, text="Mask only", variable=self.train_mask_only_var, bg=SURFACE, fg=FG, selectcolor=BG, activebackground=SURFACE, activeforeground=FG),
+            lambda f: tk.Label(f, text="clean=full auto | censored=mask-only+heuristic", bg=SURFACE, fg=FG_SOFT, font=F_SMALL),
         ); r += 1
         self._fields2(
             inner, r, "Mosaic regions",
@@ -1809,7 +1815,7 @@ class MosaicRestoreGUI:
         return f"{s // 60:02d}:{s % 60:02d}"
 
     def _infer_cfg(self) -> dict[str, Any]:
-        max_regions = int(self.infer_regions_var.get().strip() or 20)
+        max_regions = int(self.infer_regions_var.get().strip() or 100)
         if max_regions < 1:
             raise ValueError("Max regions must be a positive integer")
         cfg: dict[str, Any] = {
@@ -1827,6 +1833,8 @@ class MosaicRestoreGUI:
             "fps": self._opt_float(self.fps_var.get()),
             "min_region_pixels": 16,
             "max_regions": max_regions,
+            "mask_mode": self.mask_mode_var.get().strip() or "auto",
+            "expected_regions_per_eye": 0,
         }
         if bool(self.save_prev_var.get()):
             cfg["save_preview"] = str(self.out_dir / "preview" / "gui_run")
@@ -1838,7 +1846,7 @@ class MosaicRestoreGUI:
     def _train_overrides(self) -> dict[str, Any]:
         resume = self.resume_var.get().strip()
         min_regions = int(self.train_min_regions_var.get().strip() or 1)
-        max_regions = int(self.train_max_regions_var.get().strip() or 20)
+        max_regions = int(self.train_max_regions_var.get().strip() or 100)
         if min_regions < 1 or max_regions < min_regions:
             raise ValueError("Mosaic regions must satisfy 1 <= min <= max")
         overrides: dict[str, Any] = {
@@ -1864,10 +1872,14 @@ class MosaicRestoreGUI:
         raw_lh = self.train_lookahead_var.get().strip()
         if raw_lh:
             overrides["data.lookahead_chunks"] = max(1, int(float(raw_lh)))
-        if hasattr(self, 'train_mask_only_var') and self.train_mask_only_var.get():
+        source_type = self.train_source_type_var.get().strip() if hasattr(self, 'train_source_type_var') else "clean"
+        # 2 modes: clean -> full auto (synthetic mask); censored -> mask-only + heuristic
+        if source_type == "censored":
             overrides["train.mask_only"] = True
-        if hasattr(self, 'train_source_type_var'):
-            overrides["data.source_type"] = self.train_source_type_var.get().strip() or 'clean'
+            overrides["data.source_type"] = "censored"
+        else:
+            overrides["train.mask_only"] = False
+            overrides["data.source_type"] = "clean"
         return overrides
 
     def _update_train(self, *_args: Any) -> None:

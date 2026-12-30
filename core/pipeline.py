@@ -68,7 +68,9 @@ class InferConfig:
     height: int | None = None
     fps: float | None = None
     min_region_pixels: int = 16
-    max_regions: int = 20
+    max_regions: int = 100
+    expected_regions_per_eye: int = 0  # 0=auto
+    mask_mode: str = "auto"  # auto|model|heuristic
     save_preview: str | None = None
 
     @classmethod
@@ -654,35 +656,64 @@ def _pad8(x: int, maxv: int) -> int:
     return min(maxv, ((x + 7) // 8) * 8)
 
 
-def _component_boxes(mask: np.ndarray, margin_ratio: float = 0.35, margin_min: int = 12, max_boxes: int = 20) -> list[tuple[int,int,int,int]]:
-    """Return variable-size bboxes for connected mask components (x0,y0,x1,y1)."""
-    import cv2
+def _component_boxes(mask: np.ndarray, margin_ratio: float = 0.35, margin_min: int = 12, max_boxes: int = 20,
+                     dirs: np.ndarray | None = None, adapter: Any = None) -> list[tuple[int,int,int,int]]:
+    """Return variable-size bboxes from spherical regions (no 2D connected-components)."""
     h, w = mask.shape
-    m = (mask > 0).astype(np.uint8)
-    n, labels, stats, _ = cv2.connectedComponentsWithStats(m, connectivity=8)
     boxes = []
-    for i in range(1, n):
-        x, y, bw, bh, area = stats[i]
-        if area <= 0:
-            continue
-        mx = max(margin_min, int(bw * margin_ratio))
-        my = max(margin_min, int(bh * margin_ratio))
-        x0 = max(0, int(x) - mx)
-        y0 = max(0, int(y) - my)
-        x1 = min(w, int(x + bw) + mx)
-        y1 = min(h, int(y + bh) + my)
-        # pad to multiple of 8 but keep variable size
-        x1 = max(x0 + 8, _pad8(x1 - x0, w - x0) + x0)
-        y1 = max(y0 + 8, _pad8(y1 - y0, h - y0) + y0)
-        x1 = min(w, x1)
-        y1 = min(h, y1)
-        if x1 - x0 < 8 or y1 - y0 < 8:
-            continue
-        boxes.append((x0, y0, x1, y1, int(area)))
-    # sort largest first
+    if dirs is not None and adapter is not None:
+        regs = extract_regions_spherical((mask>0).astype(np.uint8), dirs, adapter, min_pixels=16, margin_deg=0.0, max_regions=max_boxes)
+        for r in regs:
+            # project spherical region bbox via sampled boundary directions
+            angs = []
+            for a in (r.rx, r.ry):
+                angs.append(a)
+            # sample points around region center
+            pts = []
+            for da in np.linspace(-r.rx*1.2, r.rx*1.2, 12):
+                for db in np.linspace(-r.ry*1.2, r.ry*1.2, 12):
+                    # local tangent offset
+                    d = r.center.copy()
+                    # build local basis
+                    up = np.array([0.0,0.0,1.0])
+                    right = np.cross(up, d); nr=np.linalg.norm(right)
+                    if nr < 1e-6: right = np.array([1.0,0.0,0.0])
+                    else: right = right/nr
+                    up2 = np.cross(d, right)
+                    v = d + right*math.tan(da) + up2*math.tan(db)
+                    v = v / (np.linalg.norm(v)+1e-9)
+                    pts.append(v)
+            pts = np.array(pts)
+            grid_np, vmask = adapter.normalized_coords(pts.reshape(-1,1,3))
+            xs = ((grid_np[...,0].reshape(-1)+1)*0.5*(w-1))
+            ys = ((grid_np[...,1].reshape(-1)+1)*0.5*(h-1))
+            ok = vmask.reshape(-1) & np.isfinite(xs) & np.isfinite(ys)
+            if not np.any(ok):
+                continue
+            xs = xs[ok]; ys = ys[ok]
+            bw = float(xs.max()-xs.min()+1); bh = float(ys.max()-ys.min()+1)
+            mx = max(margin_min, int(bw * margin_ratio))
+            my = max(margin_min, int(bh * margin_ratio))
+            x0 = max(0, int(xs.min()) - mx); x1 = min(w, int(xs.max()) + 1 + mx)
+            y0 = max(0, int(ys.min()) - my); y1 = min(h, int(ys.max()) + 1 + my)
+            x1 = max(x0 + 8, _pad8(x1 - x0, w - x0) + x0)
+            y1 = max(y0 + 8, _pad8(y1 - y0, h - y0) + y0)
+            x1 = min(w, x1); y1 = min(h, y1)
+            if x1-x0>=8 and y1-y0>=8:
+                boxes.append((x0,y0,x1,y1,int(np.sum(ok))))
+    else:
+        # fallback: use spherical-style bounding from mask coords via angle map
+        ys_idx, xs_idx = np.where(mask > 0)
+        if len(xs_idx) == 0:
+            return []
+        x0,y0,x1,y1 = int(xs_idx.min()), int(ys_idx.min()), int(xs_idx.max())+1, int(ys_idx.max())+1
+        bw, bh = x1-x0, y1-y0
+        mx = max(margin_min, int(bw * margin_ratio)); my = max(margin_min, int(bh * margin_ratio))
+        x0=max(0,x0-mx); y0=max(0,y0-my); x1=min(w,x1+mx); y1=min(h,y1+my)
+        x1=max(x0+8,_pad8(x1-x0,w-x0)+x0); y1=max(y0+8,_pad8(y1-y0,h-y0)+y0)
+        boxes=[(x0,y0,min(w,x1),min(h,y1),int(len(xs_idx)))]
     boxes.sort(key=lambda b: b[4], reverse=True)
     boxes = [(x0,y0,x1,y1) for x0,y0,x1,y1,_ in boxes[:max_boxes]]
-    # merge overlapping boxes
     merged = []
     for b in boxes:
         x0,y0,x1,y1 = b
@@ -700,13 +731,90 @@ def _component_boxes(mask: np.ndarray, margin_ratio: float = 0.35, margin_min: i
                     keep.append(mbox)
             merged = keep
         merged.append((x0,y0,x1,y1))
-    # ensure 8-aligned and in bounds
     out = []
-    H,W = mask.shape
     for x0,y0,x1,y1 in merged:
-        x1 = min(W, max(x0+8, _pad8(x1-x0, W-x0)+x0))
-        y1 = min(H, max(y0+8, _pad8(y1-y0, H-y0)+y0))
+        x1 = min(w, max(x0+8, _pad8(x1-x0, w-x0)+x0))
+        y1 = min(h, max(y0+8, _pad8(y1-y0, h-y0)+y0))
         out.append((x0,y0,x1,y1))
+    return out
+
+
+def _heuristic_mosaic_mask(frame_rgb: np.ndarray, min_area: int = 64, adapter: Any = None) -> np.ndarray:
+    """Spherical-space square pixelation detector.
+    Works on tangent patches sampled from sphere (not 2D equirect grid)."""
+    import cv2
+    import torch
+    img = frame_rgb.astype(np.float32)
+    if img.max() > 1.5:
+        img = img / 255.0
+    h, w = img.shape[:2]
+    score = np.zeros((h, w), dtype=np.float32)
+    weight = np.zeros((h, w), dtype=np.float32)
+    # sample tangent patches on spherical grid
+    # grid over lat/lon in valid domain
+    lat_steps = max(4, h // 64)
+    lon_steps = max(8, w // 64)
+    lats = np.linspace(-math.pi/2*0.95, math.pi/2*0.95, lat_steps)
+    lons = np.linspace(-math.pi*0.95, math.pi*0.95, lon_steps)
+    # patch angular size
+    for lat in lats:
+        for lon in lons:
+            center = np.array([
+                math.cos(lat)*math.cos(lon),
+                math.cos(lat)*math.sin(lon),
+                math.sin(lat)
+            ], dtype=np.float64)
+            # skip if outside typical 180 SBS domain
+            # make small tangent patch
+            try:
+                dirs = tangent_patch_directions(center, rx=math.radians(12), ry=math.radians(12), size=96, roll=0.0)
+            except Exception:
+                continue
+            # sample frame on sphere
+            patch_t, valid = sample_erp_torch(
+                torch.from_numpy(np.ascontiguousarray(img.transpose(2,0,1))).unsqueeze(0),
+                dirs, default_adapter, padding_mode="border")
+            patch = patch_t[0].detach().cpu().numpy().transpose(1,2,0)
+            valid_np = valid.detach().cpu().numpy().astype(bool)
+            if valid_np.mean() < 0.2:
+                continue
+            gray = cv2.cvtColor(patch.astype(np.float32), cv2.COLOR_RGB2GRAY)
+            s_patch = np.zeros(gray.shape, dtype=np.float32)
+            for bs in (6, 8, 12, 16, 24):
+                small = cv2.resize(gray, (max(1,96//bs), max(1,96//bs)), interpolation=cv2.INTER_LINEAR)
+                up = cv2.resize(small, (96,96), interpolation=cv2.INTER_NEAREST)
+                diff = np.abs(gray - up)
+                flat = 1.0 - np.clip(cv2.GaussianBlur(diff, (bs|1, bs|1), 0) * 20.0, 0, 1)
+                gx = np.abs(cv2.Sobel(up, cv2.CV_32F, 1, 0, ksize=3))
+                gy = np.abs(cv2.Sobel(up, cv2.CV_32F, 0, 1, ksize=3))
+                grid = cv2.GaussianBlur((gx+gy), (7,7), 0)
+                grid = np.clip(grid * 6.0, 0, 1)
+                s_patch = np.maximum(s_patch, (flat * (0.4 + 0.6*grid)).astype(np.float32))
+            s_patch = s_patch * valid_np.astype(np.float32)
+            # project back: map patch pixels to equirect coords
+            # use adapter normalized coords to get target pixel locations
+            from adapters.equirect import EquirectAdapter
+            # compute equirect pixel indices for dirs
+            lonv = np.arctan2(dirs[...,1], dirs[...,0])
+            latv = np.arcsin(np.clip(dirs[...,2], -1, 1))
+            # assume full 360 equirect mapping for index (approx) using adapter-like formula
+            # better use adapter.normalized_coords
+            try:
+                grid_np, v2 = default_adapter.normalized_coords(dirs)
+                xs = ((grid_np[...,0] + 1) * 0.5 * (w-1)).astype(np.int32)
+                ys = ((grid_np[...,1] + 1) * 0.5 * (h-1)).astype(np.int32)
+                ok = v2 & (xs>=0)&(xs<w)&(ys>=0)&(ys<h)
+                np.add.at(score, (ys[ok], xs[ok]), s_patch[ok])
+                np.add.at(weight, (ys[ok], xs[ok]), 1.0)
+            except Exception:
+                continue
+    out = np.zeros((h,w), dtype=np.float32)
+    nz = weight > 0
+    out[nz] = score[nz] / weight[nz]
+    out = cv2.GaussianBlur(out, (15,15), 0)
+    mx = float(out.max())
+    if mx > 1e-6:
+        out = out / mx
     return out
 
 
@@ -771,9 +879,14 @@ def _process_chunk_eyes(
             dw, dh = w, h
         eye_small = eye
         if (dw, dh) != (w, h):
-            eye_small = np.stack([
-                cv2.resize(eye[i], (dw, dh), interpolation=cv2.INTER_AREA) for i in range(t_count)
-            ], axis=0)
+            # spherical downsample by sampling sphere directions at target resolution
+            dirs_small = adapter.directions(dh, dw)
+            eye_small_list = []
+            for i in range(t_count):
+                timg = torch.from_numpy(np.ascontiguousarray(eye[i].transpose(2,0,1))).unsqueeze(0)
+                samp, _ = sample_erp_torch(timg, dirs_small, adapter, padding_mode="border")
+                eye_small_list.append(samp[0].detach().cpu().numpy().transpose(1,2,0))
+            eye_small = np.stack(eye_small_list, axis=0)
         x_small = torch.from_numpy(np.ascontiguousarray(eye_small.transpose(0, 3, 1, 2))).to(device)
         v_small = torch.as_tensor(adapter.in_domain(adapter.directions(dh, dw)), dtype=torch.float32, device=device).view(1,1,1,dh,dw)
         with torch.no_grad():
@@ -798,12 +911,51 @@ def _process_chunk_eyes(
             mask_full = smoothed
         next_prev_masks.append(mask_full[-1].detach().clone())
 
-        mask_union = (mask_full.max(dim=0).values.detach().cpu().numpy() >= cfg.mask_threshold) & valid_np
+        # Heuristic mask fallback/assist (blocky mosaic detector) - works without trained model.
+        use_model = cfg.mask_mode in ("auto","model")
+        use_heur = cfg.mask_mode in ("auto","heuristic")
+        model_mask_np = mask_full.detach().cpu().numpy().astype(np.float32)
+        heur_np = None
+        if use_heur:
+            heur_np = np.stack([_heuristic_mosaic_mask(orig_eye[ti], adapter=adapter) for ti in range(t_count)], axis=0)
+            heur_np = heur_np * valid_np.astype(np.float32)[None, ...]
+        if cfg.mask_mode == "heuristic" and heur_np is not None:
+            comb = heur_np
+        elif cfg.mask_mode == "auto" and heur_np is not None:
+            comb = np.maximum(model_mask_np, heur_np * 0.8)
+        else:
+            comb = model_mask_np
+
+        expected = int(getattr(cfg, "expected_regions_per_eye", 0) or 0)
+        max_regions = max(1, expected or int(cfg.max_regions or 100))
+        mask_union = (np.max(comb, axis=0) >= cfg.mask_threshold) & valid_np
+        # if expected count given, keep top-N components by score
+        if expected > 0:
+            mu = (np.max(comb, axis=0) * valid_np.astype(np.float32))
+            m_bin = (mu >= min(cfg.mask_threshold, 0.2)).astype(np.uint8)
+            ncc, lab, st, _ = cv2.connectedComponentsWithStats(m_bin, connectivity=8)
+            if ncc > 1:
+                scored = []
+                for i in range(1, ncc):
+                    area = int(st[i, cv2.CC_STAT_AREA])
+                    if area < cfg.min_region_pixels:
+                        continue
+                    comp = (lab == i)
+                    scored.append((float(mu[comp].mean()), area, i))
+                scored.sort(reverse=True)
+                keep = set([i for _,_,i in scored[:expected]])
+                mask_union = np.isin(lab, list(keep)) & valid_np
+                keep2 = mask_union.astype(np.float32)
+                comb = comb * keep2[None,...]
+
         frame_region_counts = []
-        for ti in range(mask_full.shape[0]):
-            m_np = (mask_full[ti].detach().cpu().numpy() >= cfg.mask_threshold).astype(np.uint8)
-            regs = extract_regions_spherical(m_np, dirs_full, adapter, min_pixels=cfg.min_region_pixels, margin_deg=cfg.margin_deg, max_regions=max(1, cfg.max_regions))
+        for ti in range(comb.shape[0]):
+            m_np = (comb[ti] >= cfg.mask_threshold).astype(np.uint8) & valid_np.astype(np.uint8)
+            regs = extract_regions_spherical(m_np, dirs_full, adapter, min_pixels=cfg.min_region_pixels, margin_deg=cfg.margin_deg, max_regions=max_regions)
             frame_region_counts.append(len(regs))
+        stats.setdefault("frame_region_counts", []).extend(frame_region_counts)
+
+        boxes = _component_boxes(mask_union.astype(np.uint8), margin_ratio=0.35, margin_min=12, max_boxes=max_regions, dirs=dirs_full, adapter=adapter)
         eye_idx = len(next_prev_masks) - 1
         stats.setdefault("frame_region_counts", []).extend(frame_region_counts)
         stats.setdefault("eye_region_counts", []).append({"eye": eye_idx, "per_frame": frame_region_counts})
