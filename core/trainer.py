@@ -621,7 +621,16 @@ class Trainer:
                     m = _heuristic_mosaic_mask(frames_clean[bi, ti], adapter=self.adapter)
                     masks.append(m)
                     # count per eye
-                    thr = float(self.cfg.get("train", {}).get("mask_threshold", 0.4))
+                    thr_cfg = float(self.cfg.get("train", {}).get("mask_threshold", 0.4))
+                    fixed_thr = bool(self.cfg.get("train", {}).get("mask_threshold_fixed", False))
+                    min_regions = int(self.cfg.get("generator", {}).get("min_regions", 1) or 1)
+                    max_regions = int(self.cfg.get("generator", {}).get("max_regions", 10) or 10)
+                    from core.pipeline import _select_threshold_for_regions
+                    # auto-select thr over full frame (both eyes) if not fixed
+                    dirs_full = self.adapter.directions(h, w)
+                    valid_np = self.adapter.in_domain(dirs_full)
+                    thr = _select_threshold_for_regions(m * valid_np.astype(np.float32), valid_np, self.adapter,
+                        min_regions=min_regions, max_regions=max_regions, default_thr=thr_cfg, fixed=fixed_thr, min_pixels=16)
                     eye_counts = []
                     full = (m > thr).astype(np.uint8)
                     # split by adapter eye layout

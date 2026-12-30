@@ -1244,7 +1244,9 @@ class MosaicRestoreGUI:
         self.fps_var = tk.StringVar(value="")
         self.chunk_var = tk.StringVar(value="2")
         self.tile_var = tk.StringVar(value="32")
-        self.thr_var = tk.StringVar(value="0.35")
+        self.thr_var = tk.StringVar(value="0.40")
+        self.infer_thr_fixed_var = tk.BooleanVar(value=False)
+        self.infer_min_regions_var = tk.StringVar(value="1")
         self.infer_regions_var = tk.StringVar(value="10")
         self.mask_mode_var = tk.StringVar(value="auto")
         self.codec_var = tk.StringVar(value="libx264")
@@ -1275,8 +1277,13 @@ class MosaicRestoreGUI:
             lambda f: PrefixedEntry(f, "TILE", self.tile_var, bg=SURFACE, width=3),
         ); r += 1
         self._fields2(
-            inner, r, "Thr / Regions",
-            lambda f: PrefixedEntry(f, "THR", self.thr_var, bg=SURFACE, width=3),
+            inner, r, "Mask threshold",
+            lambda f: PrefixedEntry(f, "THR", self.thr_var, bg=SURFACE, width=4),
+            lambda f: ThemedCheck(f, "Fixed THR", self.infer_thr_fixed_var, bg=SURFACE),
+        ); r += 1
+        self._fields2(
+            inner, r, "Regions min/max",
+            lambda f: PrefixedEntry(f, "MIN", self.infer_min_regions_var, bg=SURFACE, width=3),
             lambda f: PrefixedEntry(f, "MAX", self.infer_regions_var, bg=SURFACE, width=3),
         ); r += 1
         self._fields2(
@@ -1397,6 +1404,7 @@ class MosaicRestoreGUI:
         self.train_min_regions_var = tk.StringVar(value="1")
         self.train_max_regions_var = tk.StringVar(value="10")
         self.train_thresh_var = tk.StringVar(value="0.40")
+        self.train_thr_fixed_var = tk.BooleanVar(value=False)
         self.train_max_width_var = tk.StringVar(value="0")
         self.train_lookahead_var = tk.StringVar(value="2")
         self.train_mask_only_var = tk.BooleanVar(value=False)
@@ -1458,7 +1466,7 @@ class MosaicRestoreGUI:
         self._fields2(
             inner, r, "Mask threshold",
             lambda f: PrefixedEntry(f, "THR", self.train_thresh_var, bg=SURFACE, width=4),
-            lambda f: tk.Label(f, text="censored detect", bg=SURFACE, fg=FG_SOFT, font=F_SMALL),
+            lambda f: ThemedCheck(f, "Fixed THR", self.train_thr_fixed_var, bg=SURFACE),
         ); r += 1
         self._fields2(
             inner, r, "LR / Precision",
@@ -1871,14 +1879,18 @@ class MosaicRestoreGUI:
         return f"{s // 60:02d}:{s % 60:02d}"
 
     def _infer_cfg(self) -> dict[str, Any]:
+        min_regions = int(self.infer_min_regions_var.get().strip() or 1)
         max_regions = int(self.infer_regions_var.get().strip() or 10)
-        if max_regions < 1:
-            raise ValueError("Max regions must be a positive integer")
+        if min_regions < 1 or max_regions < min_regions:
+            raise ValueError("Regions must satisfy 1 <= min <= max")
         cfg: dict[str, Any] = {
             "format": self.fmt_var.get().strip() or "180-sbs-eqr",
             "chunk_size": int(self.chunk_var.get().strip() or 2),
             "tile_size": int(self.tile_var.get().strip() or 32),
-            "mask_threshold": float(self.thr_var.get().strip() or 0.5),
+            "mask_threshold": float(self.thr_var.get().strip() or 0.40),
+            "mask_threshold_fixed": bool(self.infer_thr_fixed_var.get()),
+            "min_regions": min_regions,
+            "max_regions": max_regions,
             "precision": self.prec_var.get().strip() or "auto",
             "device": "auto",
             "checkpoint": self.ckpt_var.get().strip(),
@@ -1917,6 +1929,7 @@ class MosaicRestoreGUI:
             "train.lr": float(self.lr_var.get().strip() or 2e-4),
             "train.precision": self.tprec_var.get().strip() or "fp32",
             "train.mask_threshold": float(self.train_thresh_var.get().strip() or 0.40),
+            "train.mask_threshold_fixed": bool(self.train_thr_fixed_var.get()),
             "train.checkpoint_dir": self.ckpt_dir_var.get().strip(),
             "train.resume": resume or None,
             # The installed app dir (/opt/mosaic-restore) is root-owned and

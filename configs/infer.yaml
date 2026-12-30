@@ -4,6 +4,7 @@ infer:
   chunk_size: 2             # temporal chunk streamed through ffmpeg pipes
   tile_size: 32             # tangent spherical ROI patch size (auto-reduced on OOM)
   mask_threshold: 0.40
+  mask_threshold_fixed: false
   margin_deg: 1.5
   feather_deg: 2.0
   color_match: true

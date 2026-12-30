@@ -68,7 +68,9 @@ class InferConfig:
     height: int | None = None
     fps: float | None = None
     min_region_pixels: int = 16
+    min_regions: int = 1
     max_regions: int = 100
+    mask_threshold_fixed: bool = False
     expected_regions_per_eye: int = 0  # 0=auto
     mask_mode: str = "auto"  # auto|model|heuristic
     save_preview: str | None = None
@@ -738,6 +740,38 @@ def _component_boxes(mask: np.ndarray, margin_ratio: float = 0.35, margin_min: i
     return out
 
 
+def _count_mask_regions(mask_bin: np.ndarray, adapter: Any, min_pixels: int = 16, max_regions: int = 100) -> int:
+    # downscale for speed
+    H,W = mask_bin.shape
+    ds = max(1, min(4, H//120 if H>120 else 1))
+    m = mask_bin[::ds, ::ds]
+    dirs = adapter.directions(m.shape[0], m.shape[1])
+    regs = extract_regions_spherical(m.astype(np.uint8), dirs, adapter, min_pixels=max(4, min_pixels//(ds*ds)), margin_deg=4.0, max_regions=max_regions)
+    return len(regs)
+
+
+def _select_threshold_for_regions(score: np.ndarray, valid_np: np.ndarray, adapter: Any, *, min_regions: int, max_regions: int, default_thr: float, fixed: bool, min_pixels: int = 16) -> float:
+    if fixed:
+        return float(default_thr)
+    lo = max(1, int(min_regions))
+    hi = max(lo, int(max_regions))
+    best_thr = float(default_thr)
+    best_score = None
+    for thr in [0.55, 0.5, 0.45, 0.42, 0.4, 0.38, 0.35, 0.32, 0.3, 0.25, 0.2, 0.15]:
+        n = _count_mask_regions(((score >= thr) & valid_np), adapter, min_pixels=min_pixels, max_regions=hi+5)
+        # score: prefer in range, then closest to middle, then higher threshold
+        in_range = lo <= n <= hi
+        dist = 0 if in_range else (lo - n if n < lo else n - hi)
+        key = (0 if in_range else 1, dist, -thr)
+        if best_score is None or key < best_score:
+            best_score = key
+            best_thr = thr
+            if in_range:
+                # keep searching but prefer higher thr in range
+                pass
+    return float(best_thr)
+
+
 def _heuristic_mosaic_mask(frame_rgb: np.ndarray, min_area: int = 64, adapter: Any = None) -> np.ndarray:
     """Spherical-space square pixelation detector on tangent patches (no cv2 2D ops)."""
     import torch
@@ -911,11 +945,20 @@ def _process_chunk_eyes(
             comb = model_mask_np
 
         max_regions = max(1, int(cfg.max_regions or 100))
-        mask_union = (np.max(comb, axis=0) >= cfg.mask_threshold) & valid_np
+        min_regions = max(1, int(getattr(cfg, 'min_regions', 1) or 1))
+        fixed_thr = bool(getattr(cfg, 'mask_threshold_fixed', False))
+        score_for_thr = np.max(comb, axis=0) * valid_np.astype(np.float32)
+        thr_used = _select_threshold_for_regions(
+            score_for_thr, valid_np, adapter,
+            min_regions=min_regions, max_regions=max_regions,
+            default_thr=float(cfg.mask_threshold), fixed=fixed_thr,
+            min_pixels=int(cfg.min_region_pixels),
+        )
+        mask_union = (score_for_thr >= thr_used) & valid_np
 
         frame_region_counts = []
         for ti in range(comb.shape[0]):
-            m_np = (comb[ti] >= cfg.mask_threshold).astype(np.uint8) & valid_np.astype(np.uint8)
+            m_np = ((comb[ti] * valid_np.astype(np.float32)) >= thr_used).astype(np.uint8)
             regs = extract_regions_spherical(m_np, dirs_full, adapter, min_pixels=cfg.min_region_pixels, margin_deg=cfg.margin_deg, max_regions=max_regions)
             frame_region_counts.append(len(regs))
         eye_idx = len(next_prev_masks) - 1
