@@ -437,7 +437,7 @@ class SphericalChunkDataset:
             h, w = rgb.shape[:2]
             nw, nh = _scaled_size(w, h, self.max_width)
             if (nw, nh) != (w, h):
-                rgb = _spherical_resize_rgb(rgb, nw, nh, self.adapter_name)
+                rgb = _spherical_resize_rgb(rgb, nw, nh, self.adapter.name)
             frames.append((rgb.astype(np.float32) / 255.0))
             last = arr
         return np.stack(frames, axis=0)
