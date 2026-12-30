@@ -780,7 +780,7 @@ def _select_threshold_for_regions(score: np.ndarray, valid_np: np.ndarray, adapt
 
 
 def _heuristic_mosaic_mask(frame_rgb: np.ndarray, min_area: int = 64, adapter: Any = None) -> np.ndarray:
-    """Spherical mosaic detector: project to sphere, scan on spherical angular cells."""
+    """Spherical mosaic detector: project to sphere, scan periodic block cells on S2."""
     import torch
     dev = torch.device("cuda") if torch.cuda.is_available() else torch.device("cpu")
     img = frame_rgb.astype(np.float32)
@@ -788,7 +788,6 @@ def _heuristic_mosaic_mask(frame_rgb: np.ndarray, min_area: int = 64, adapter: A
         img = img / 255.0
     h, w = img.shape[:2]
     ad = adapter or default_adapter
-    # 1) project to spherical grid (directions on S2)
     hs = min(h, 540)
     ws = min(w, 1080)
     dirs = ad.directions(hs, ws)
@@ -798,45 +797,54 @@ def _heuristic_mosaic_mask(frame_rgb: np.ndarray, min_area: int = 64, adapter: A
     rgb = samp[0]
     valid_t = torch.as_tensor(valid.astype(np.float32), device=dev).unsqueeze(0)
 
-    # spherical coordinates
     lon = torch.as_tensor(np.arctan2(dirs[...,1], dirs[...,0]).astype(np.float32), device=dev)
     lat = torch.as_tensor(np.arcsin(np.clip(dirs[...,2], -1, 1)).astype(np.float32), device=dev)
-
     score = torch.zeros((1, hs, ws), dtype=torch.float32, device=dev)
-    for cell_deg in (0.8, 1.2, 1.8, 2.5):
+
+    def sample_at(dlon, dlat):
+        lon2 = lon + dlon
+        lat2 = torch.clamp(lat + dlat, -math.pi/2+1e-4, math.pi/2-1e-4)
+        x2 = torch.cos(lat2)*torch.cos(lon2)
+        y2 = torch.cos(lat2)*torch.sin(lon2)
+        z2 = torch.sin(lat2)
+        dirs_n = torch.stack([x2,y2,z2], dim=-1).detach().cpu().numpy().astype(np.float64)
+        samp_n, valid_n = sample_erp_torch(img_t, dirs_n, ad, padding_mode="border")
+        return samp_n[0], valid_n.to(dev).float().unsqueeze(0)
+
+    for cell_deg in (0.8, 1.2, 1.8):
         d = math.radians(cell_deg)
-        cell_lon = torch.floor((lon + math.pi) / d)
-        cell_lat = torch.floor((lat + math.pi/2) / d)
-
-        def sample_at(dlon, dlat):
-            lon2 = lon + dlon
-            lat2 = torch.clamp(lat + dlat, -math.pi/2+1e-4, math.pi/2-1e-4)
-            x2 = torch.cos(lat2)*torch.cos(lon2)
-            y2 = torch.cos(lat2)*torch.sin(lon2)
-            z2 = torch.sin(lat2)
-            dirs_n = torch.stack([x2,y2,z2], dim=-1).detach().cpu().numpy().astype(np.float64)
-            samp_n, valid_n = sample_erp_torch(img_t, dirs_n, ad, padding_mode="border")
-            return samp_n[0], valid_n.to(dev).float().unsqueeze(0), lon2, lat2
-
+        # periodic 3-cell pattern on sphere along two axes
         axis_scores = []
         for dlon, dlat in [(d, 0.0), (0.0, d)]:
-            rgb_in, v_in, lon_in, lat_in = sample_at(dlon*0.15, dlat*0.15)
-            same_in = 1.0 - torch.clamp(torch.mean(torch.abs(rgb - rgb_in), dim=0, keepdim=True) * 18.0, 0, 1)
+            # centers of 3 adjacent spherical cells
+            c0 = rgb
+            c1, v1 = sample_at(dlon, dlat)
+            c2, v2 = sample_at(dlon*2, dlat*2)
+            cm1, vm1 = sample_at(-dlon, -dlat)
+            v = v1*v2*vm1
 
-            rgb_out, v_out, lon_out, lat_out = sample_at(dlon*0.65, dlat*0.65)
-            cross = torch.clamp(torch.mean(torch.abs(rgb - rgb_out), dim=0, keepdim=True) * 10.0, 0, 1)
-            diff_cell = (((torch.floor((lon_out + math.pi)/d) != cell_lon) |
-                          (torch.floor((lat_out + math.pi/2)/d) != cell_lat)).float().unsqueeze(0))
+            # each cell interior uniform (sample near center)
+            u0a,_ = sample_at(dlon*0.15, dlat*0.15)
+            u1a,_ = sample_at(dlon+dlon*0.15, dlat+dlat*0.15)
+            u2a,_ = sample_at(dlon*2+dlon*0.15, dlat*2+dlat*0.15)
+            um1a,_ = sample_at(-dlon+dlon*0.15, -dlat+dlat*0.15)
+            same0 = 1.0 - torch.clamp(torch.mean(torch.abs(c0-u0a), dim=0, keepdim=True)*25.0,0,1)
+            same1 = 1.0 - torch.clamp(torch.mean(torch.abs(c1-u1a), dim=0, keepdim=True)*25.0,0,1)
+            same2 = 1.0 - torch.clamp(torch.mean(torch.abs(c2-u2a), dim=0, keepdim=True)*25.0,0,1)
+            samem1= 1.0 - torch.clamp(torch.mean(torch.abs(cm1-um1a), dim=0, keepdim=True)*25.0,0,1)
+            same = (same0*same1*same2*samem1).clamp(0,1)
 
-            rgb_n1, v_n1, _, _ = sample_at(dlon*1.15, dlat*1.15)
-            rgb_n2, v_n2, _, _ = sample_at(dlon*1.35, dlat*1.35)
-            same_out = 1.0 - torch.clamp(torch.mean(torch.abs(rgb_n1 - rgb_n2), dim=0, keepdim=True) * 18.0, 0, 1)
+            # boundaries between cells have jumps
+            b01 = torch.clamp(torch.mean(torch.abs(c0-c1), dim=0, keepdim=True)*14.0,0,1)
+            b12 = torch.clamp(torch.mean(torch.abs(c1-c2), dim=0, keepdim=True)*14.0,0,1)
+            bm10= torch.clamp(torch.mean(torch.abs(cm1-c0), dim=0, keepdim=True)*14.0,0,1)
+            boundary = (b01*b12*bm10).clamp(0,1)
 
-            v = v_in * v_out * v_n1 * v_n2
-            axis_scores.append(same_in * cross * same_out * diff_cell * v)
+            mean_jump = (b01 + b12 + bm10) / 3.0
+            s_axis = same * boundary * (mean_jump > 0.12).float() * v
+            axis_scores.append(s_axis)
 
-        # square mosaic on sphere: require grid evidence on both spherical axes
-        s = torch.sqrt(torch.clamp(axis_scores[0] * axis_scores[1], 0, 1)) * valid_t
+        s = torch.sqrt(torch.clamp(axis_scores[0]*axis_scores[1], 0, 1)) * valid_t
         score = torch.maximum(score, s)
 
     out_t = score.clamp(0,1)
