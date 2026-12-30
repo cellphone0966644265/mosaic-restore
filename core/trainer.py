@@ -593,13 +593,18 @@ class Trainer:
         grid = torch.as_tensor(grid_np.astype(np.float32), device=x.device).unsqueeze(0)
         # sample all frames/batch into tangent patch
         def sample_bt(tensor):
-            bt = tensor.reshape(b*t, tensor.shape[2], h, w)
-            out = F.grid_sample(bt, grid.expand(b*t,-1,-1,-1), mode='bilinear', padding_mode='border', align_corners=False)
-            return out.reshape(b, t, tensor.shape[2], patch_size, patch_size)
+            tb, tt = tensor.shape[0], tensor.shape[1]
+            bt = tensor.reshape(tb*tt, tensor.shape[2], h, w)
+            out = F.grid_sample(bt, grid.expand(tb*tt,-1,-1,-1), mode='bilinear', padding_mode='border', align_corners=False)
+            return out.reshape(tb, tt, tensor.shape[2], patch_size, patch_size)
         x = sample_bt(x)
         y = sample_bt(y)
         mask = sample_bt(mask)
-        sw = sample_bt(sw)
+        # sw may be [1,1,1,H,W] broadcast weight
+        if sw.shape[0] == 1 and sw.shape[1] == 1 and (b != 1 or t != 1):
+            sw = sample_bt(sw)  # keep [1,1,1,P,P]
+        else:
+            sw = sample_bt(sw)
         # focus: outside mask+context -> black
         focus = (mask > 0.1).float()
         k = max(3, min(31, (patch_size//20)*2+1))
