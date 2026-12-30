@@ -741,14 +741,12 @@ def _component_boxes(mask: np.ndarray, margin_ratio: float = 0.35, margin_min: i
 
 
 def _count_mask_regions(mask_bin: np.ndarray, adapter: Any, min_pixels: int = 16, max_regions: int = 100) -> int:
-    # spherical region count on downscaled mask
-    H, W = mask_bin.shape
-    ds = max(1, min(8, H // 120 if H > 120 else 1))
-    m = (mask_bin[::ds, ::ds] > 0)
+    # spherical region count on mask grid
+    m = np.asarray(mask_bin > 0)
     if not m.any():
         return 0
     dirs = adapter.directions(m.shape[0], m.shape[1])
-    regs = extract_regions_spherical(m.astype(np.float32), dirs, adapter, min_pixels=max(4, min_pixels // max(1, ds * ds)), margin_deg=3.0, max_regions=max_regions)
+    regs = extract_regions_spherical(m.astype(np.float32), dirs, adapter, min_pixels=max(1, int(min_pixels)), margin_deg=3.0, max_regions=max_regions)
     return len(regs)
 
 
@@ -757,7 +755,7 @@ def _select_threshold_for_regions(score: np.ndarray, valid_np: np.ndarray, adapt
         return float(default_thr)
     lo = max(1, int(min_regions))
     hi = max(lo, int(max_regions))
-    ds = max(1, min(8, score.shape[0] // 120 if score.shape[0] > 120 else 1))
+    ds = max(1, min(4, score.shape[0] // 240 if score.shape[0] > 240 else 1))
     s = score[::ds, ::ds]
     v = valid_np[::ds, ::ds]
     h2, w2 = s.shape
@@ -770,8 +768,9 @@ def _select_threshold_for_regions(score: np.ndarray, valid_np: np.ndarray, adapt
     best_score = None
     for thr in [0.5,0.45,0.4,0.35,0.3,0.25,0.22,0.2,0.18,0.16,0.15,0.12,0.1,0.08,0.05]:
         mask = (s >= thr) & v
-        nL = _count_mask_regions(mask[:, :mid], adapter, min_pixels=max(4, min_pixels // (ds * ds)), max_regions=hi + 10)
-        nR = _count_mask_regions(mask[:, mid:], adapter, min_pixels=max(4, min_pixels // (ds * ds)), max_regions=hi + 10)
+        mp = max(2, int(min_pixels) // max(1, ds * ds))
+        nL = _count_mask_regions(mask[:, :mid], adapter, min_pixels=mp, max_regions=hi + 10)
+        nR = _count_mask_regions(mask[:, mid:], adapter, min_pixels=mp, max_regions=hi + 10)
         n = max(nL, nR)
         in_range = (lo <= nL <= hi) and (lo <= nR <= hi)
         dist = (0 if lo <= nL <= hi else min(abs(nL-lo), abs(nL-hi))) + (0 if lo <= nR <= hi else min(abs(nR-lo), abs(nR-hi)))
