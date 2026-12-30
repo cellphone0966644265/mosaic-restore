@@ -561,44 +561,52 @@ class Trainer:
         return batch
 
     def _focus_crop(self, x, y, mask, sw, pad_ratio=0.35, min_pad=12):
-        """Crop ROI around mask union (variable size). No full-frame tensor through model."""
+        """Spherical tangent-patch crop around mask union (no 2D equirect crop)."""
         import torch
+        import torch.nn.functional as F
+        from core.spherical import tangent_patch_directions
         b, t, _, h, w = mask.shape
-        union = (mask > 0.5).any(dim=1).any(dim=1)[0]  # [H,W]
-        ys, xs = torch.where(union)
+        union = (mask > 0.5).any(dim=1).any(dim=1)[0].detach().cpu().numpy()  # [H,W]
+        ys, xs = np.where(union)
         if len(xs) == 0:
-            # fallback small center crop to avoid full-frame cost
-            ch, cw = min(h, 128), min(w, 128)
-            y0 = (h-ch)//2; x0=(w-cw)//2
-            return x[..., y0:y0+ch, x0:x0+cw], y[..., y0:y0+ch, x0:x0+cw], mask[..., y0:y0+ch, x0:x0+cw], sw[..., y0:y0+ch, x0:x0+cw]
-        x0i, x1i = int(xs.min().item()), int(xs.max().item())+1
-        y0i, y1i = int(ys.min().item()), int(ys.max().item())+1
-        bw, bh = x1i-x0i, y1i-y0i
-        mx = max(min_pad, int(bw*pad_ratio))
-        my = max(min_pad, int(bh*pad_ratio))
-        x0i = max(0, x0i-mx); y0i=max(0, y0i-my)
-        x1i = min(w, x1i+mx); y1i=min(h, y1i+my)
-        # pad to multiple of 8
-        def p8(v, maxv, start):
-            nv = ((v+7)//8)*8
-            end = min(maxv, start+nv)
-            start = max(0, end-nv)
-            return start, end
-        x0i,x1i = p8(x1i-x0i, w, x0i)
-        y0i,y1i = p8(y1i-y0i, h, y0i)
-        x = x[..., y0i:y1i, x0i:x1i]
-        y = y[..., y0i:y1i, x0i:x1i]
-        mask = mask[..., y0i:y1i, x0i:x1i]
-        sw = sw[..., y0i:y1i, x0i:x1i]
-        # focus: outside mask+context -> black (keep in-place coords conceptually; tensor is ROI)
+            # fallback small spherical patch at center
+            center = np.array([1.0,0.0,0.0], dtype=np.float64)
+        else:
+            # use spherical center of mask pixels
+            dirs = self.adapter.directions(h, w)
+            pts = dirs[ys, xs]
+            center = pts.mean(axis=0)
+            n = np.linalg.norm(center)
+            center = center / n if n > 1e-9 else np.array([1.0,0.0,0.0], dtype=np.float64)
+        # estimate angular size from mask extent on sphere
+        if len(xs) > 0:
+            dirs = self.adapter.directions(h, w)
+            pts = dirs[ys, xs]
+            ang = np.arccos(np.clip(np.abs(pts @ center), -1, 1))
+            radius = float(np.percentile(ang, 95)) * (1.0 + pad_ratio)
+            radius = float(np.clip(radius, math.radians(4), math.radians(45)))
+        else:
+            radius = math.radians(12)
+        patch_size = 128
+        dirs_patch = tangent_patch_directions(center, radius, radius, patch_size, 0.0)
+        grid_np, valid_patch = self.adapter.normalized_coords(dirs_patch)
+        grid = torch.as_tensor(grid_np.astype(np.float32), device=x.device).unsqueeze(0)
+        # sample all frames/batch into tangent patch
+        def sample_bt(tensor):
+            bt = tensor.reshape(b*t, tensor.shape[2], h, w)
+            out = F.grid_sample(bt, grid.expand(b*t,-1,-1,-1), mode='bilinear', padding_mode='border', align_corners=False)
+            return out.reshape(b, t, tensor.shape[2], patch_size, patch_size)
+        x = sample_bt(x)
+        y = sample_bt(y)
+        mask = sample_bt(mask)
+        sw = sample_bt(sw)
+        # focus: outside mask+context -> black
         focus = (mask > 0.1).float()
-        # dilate focus for context
-        k = max(3, min(31, (max(y1i-y0i, x1i-x0i)//20)*2+1))
+        k = max(3, min(31, (patch_size//20)*2+1))
         kernel = torch.ones(1,1,k,k, device=x.device, dtype=x.dtype)
-        focus_ctx = torch.clamp(torch.nn.functional.conv2d(focus.reshape(-1,1,y1i-y0i,x1i-x0i), kernel, padding=k//2), 0, 1).reshape(b*t,1,y1i-y0i,x1i-x0i)
-        x_flat = x.reshape(b*t,3,y1i-y0i,x1i-x0i)
-        x_flat = x_flat * focus_ctx  # black outside
-        x = x_flat.reshape(b,t,3,y1i-y0i,x1i-x0i)
+        focus_ctx = torch.clamp(F.conv2d(focus.reshape(-1,1,patch_size,patch_size), kernel, padding=k//2), 0, 1).reshape(b*t,1,patch_size,patch_size)
+        x_flat = x.reshape(b*t,3,patch_size,patch_size) * focus_ctx
+        x = x_flat.reshape(b,t,3,patch_size,patch_size)
         return x, y, mask, sw
 
     def _prep_batch(self, frames_clean: np.ndarray, generator: SphericalSyntheticMosaicGenerator):

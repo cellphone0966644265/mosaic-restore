@@ -936,7 +936,12 @@ def _process_chunk_eyes(
         stats.setdefault("frame_region_counts", []).extend(frame_region_counts)
         stats.setdefault("eye_region_counts", []).append({"eye": eye_idx, "per_frame": frame_region_counts})
 
-        boxes = _component_boxes(mask_union.astype(np.uint8), margin_ratio=0.35, margin_min=12, max_boxes=max(1, cfg.max_regions))
+        regs = extract_regions_spherical((mask_union>0).astype(np.uint8), dirs_full, adapter, min_pixels=cfg.min_region_pixels, margin_deg=cfg.margin_deg, max_regions=max_regions)
+        eye_idx = len(next_prev_masks) - 1
+        stats.setdefault("eye_region_counts", []).append({"eye": eye_idx, "per_frame": frame_region_counts})
+        print(f"[infer] eye={eye_idx} mosaic_regions/frame={frame_region_counts} spherical_regions={len(regs)}", flush=True)
+        stats["mask_pixels"] += int(mask_union.sum())
+        stats["regions"] += int(max(frame_region_counts) if frame_region_counts else 0)
         out_eye = orig_eye.copy()
         if want_preview:
             preview = {
@@ -946,54 +951,62 @@ def _process_chunk_eyes(
                 "mask": (np.clip(mask_full[-1].detach().cpu().numpy(),0,1)*255).astype(np.uint8),
                 "orig_frame": (np.clip(orig_eye[-1],0,1)*255).astype(np.uint8),
                 "frame": (np.clip(out_eye[-1],0,1)*255).astype(np.uint8),
-                "no_detection": len(boxes) == 0,
             }
-        if not boxes:
-            print(f"[infer] eye={eye_idx} mosaic_regions/frame={frame_region_counts} (no ROI)", flush=True)
-            out_eyes.append(out_eye)
-            continue
 
-        # 2) Group nearby regions into variable-size clusters (keep layout). Far-apart clusters stay separate.
-        boxes = _merge_nearby_boxes(boxes, gap=max(16, min(h,w)//40))
-        print(f"[infer] eye={eye_idx} mosaic_regions/frame={frame_region_counts} clusters={len(boxes)}", flush=True)
-        # 3) Process each cluster bbox once (variable size, no fixed tile). One pass per cluster.
-        boxes = _component_boxes(mask_union.astype(np.uint8), margin_ratio=0.35, margin_min=12, max_boxes=max_regions, dirs=dirs_full, adapter=adapter)
-        stats.setdefault("eye_region_counts", []).append({"eye": len(next_prev_masks)-1, "per_frame": frame_region_counts})
-        print(f"[infer] eye={len(next_prev_masks)-1} mosaic_regions/frame={frame_region_counts} clusters={len(_merge_nearby_boxes(boxes, gap=max(16, min(h,w)//40)))}", flush=True)
-        stats["mask_pixels"] += int(mask_union.sum())
-        stats["regions"] += int(max(frame_region_counts) if frame_region_counts else 0)
-        boxes = _merge_nearby_boxes(boxes, gap=max(16, min(h,w)//40))
-        for (x0,y0,x1,y1) in boxes:
-            bh, bw = y1-y0, x1-x0
-            roi = orig_eye[:, y0:y1, x0:x1, :].copy()
-            # focus canvas: keep real context, blackout only outside valid+mask-context? keep original for context.
-            roi_t = torch.from_numpy(np.ascontiguousarray(roi.transpose(0, 3, 1, 2))).to(device)
-            # mask guide for this ROI (soft). Model also predicts mask.
-            roi_mask = mask_full[:, y0:y1, x0:x1].unsqueeze(1)  # [T,1,bh,bw]
-            # Build input: pixels outside mask-context are set to 0 (black) to focus model; mask channel tells model.
-            # Keep a small context (already in bbox margin). Use mask>thr as focus, but keep context pixels as original.
-            focus = (roi_mask > max(0.1, cfg.mask_threshold * 0.5)).float()
-            # dilate focus for context
-            k = max(3, min(31, (max(bh,bw)//20)*2+1))
-            kernel = torch.ones(1,1,k,k, device=device, dtype=roi_mask.dtype)
-            focus_ctx = torch.clamp(F.conv2d(focus.reshape(-1,1,bh,bw), kernel, padding=k//2), 0, 1).reshape(t_count,1,bh,bw)
-            roi_in = roi_t * focus_ctx + roi_t * (1 - focus_ctx) * 0.0  # outside focus -> black (as requested)
-            v_roi = torch.ones(1,1,1,bh,bw, dtype=torch.float32, device=device)
+        # Restore on spherical tangent patches (no 2D equirect crop processing)
+        for reg in regs:
+            patch_size = max(64, int(cfg.tile_size) or 128)
+            patch_size = ((patch_size + 7)//8)*8
+            dirs_patch = tangent_patch_directions(reg.center, reg.rx*1.35, reg.ry*1.35, patch_size, reg.rotation)
+            grid_np, valid_patch = adapter.normalized_coords(dirs_patch)
+            grid = torch.as_tensor(grid_np.astype(np.float32), device=device).unsqueeze(0)
+            valid_t = torch.as_tensor(valid_patch.astype(np.float32), device=device).view(1,1,patch_size,patch_size)
+
+            patches = []
+            for ti in range(t_count):
+                src = torch.from_numpy(np.ascontiguousarray(orig_eye[ti:ti+1].transpose(0,3,1,2))).to(device)
+                p = F.grid_sample(src, grid, mode="bilinear", padding_mode="border", align_corners=False)
+                patches.append(p)
+            patch_seq = torch.cat(patches, dim=0).unsqueeze(0)  # [1,T,3,P,P]
+
+            # sample mask on spherical patch
+            m_patches = []
+            for ti in range(t_count):
+                m_eq = mask_full[ti:ti+1].unsqueeze(1).to(device)
+                mp = F.grid_sample(m_eq, grid, mode="bilinear", padding_mode="border", align_corners=False)
+                m_patches.append(mp)
+            mask_seq = torch.cat(m_patches, dim=0).unsqueeze(0)  # [1,T,1,P,P]
+
+            focus = (mask_seq > max(0.1, cfg.mask_threshold*0.5)).float()
+            k = max(3, min(31, (patch_size//20)*2+1))
+            kernel = torch.ones(1,1,k,k, device=device, dtype=focus.dtype)
+            focus_ctx = torch.clamp(F.conv2d(focus.reshape(-1,1,patch_size,patch_size), kernel, padding=k//2), 0, 1).reshape(1,t_count,1,patch_size,patch_size)
+            patch_in = patch_seq * focus_ctx
+            v_seq = valid_t.view(1,1,1,patch_size,patch_size)
+
             with torch.no_grad():
                 ctx = torch.autocast(device_type="cuda", dtype=torch.bfloat16, enabled=use_amp and device == "cuda")
                 with ctx:
-                    out_r = model(roi_in.unsqueeze(0), v_roi, return_aux=False)
-                restored_roi = out_r["restored"][0].float().clamp(0,1)
-                mask_roi = torch.sigmoid(out_r["mask_logits"][0].float())[:,0].unsqueeze(1)
+                    out_r = model(patch_in, v_seq, return_aux=False)
+                restored_seq = out_r["restored"][0].float().clamp(0,1)
+                mask_out = torch.sigmoid(out_r["mask_logits"][0].float())[:, :1]
                 del out_r
-            # composite back: only replace focused/masked pixels, keep original elsewhere
-            comp_mask = torch.clamp(torch.maximum(roi_mask, mask_roi) * focus_ctx, 0.0, 1.0)
-            base = torch.from_numpy(np.ascontiguousarray(roi.transpose(0,3,1,2))).to(device)
-            comp = (restored_roi * comp_mask + base * (1.0 - comp_mask)).clamp(0,1)
-            out_eye[:, y0:y1, x0:x1, :] = comp.detach().cpu().numpy().transpose(0,2,3,1)
+
+            comp_mask = torch.clamp(torch.maximum(mask_seq[0], mask_out) * focus_ctx[0] * valid_t, 0, 1)
+            # project back to equirect by spherical sample coordinates
+            xs = ((grid_np[...,0] + 1) * 0.5 * (w-1)).reshape(-1)
+            ys = ((grid_np[...,1] + 1) * 0.5 * (h-1)).reshape(-1)
+            ok = valid_patch.reshape(-1)
+            xi = np.clip(np.round(xs[ok]).astype(np.int32),0,w-1)
+            yi = np.clip(np.round(ys[ok]).astype(np.int32),0,h-1)
+            for ti in range(t_count):
+                src_patch = restored_seq[ti].detach().cpu().numpy().transpose(1,2,0).reshape(-1,3)[ok]
+                alpha = comp_mask[ti,0].detach().cpu().numpy().reshape(-1)[ok][:,None]
+                orig = out_eye[ti, yi, xi, :]
+                out_eye[ti, yi, xi, :] = (src_patch * alpha + orig * (1-alpha)).astype(np.float32)
             stats["patches"] += 1
-            del roi_t, roi_in, restored_roi, mask_roi, comp, base
-        stats["atlas"] = {"boxes": len(boxes)}
+            del patch_seq, mask_seq, restored_seq, mask_out, comp_mask
+
         if want_preview:
             preview = {
                 "input": (np.clip(orig_eye[-1],0,1)*255).astype(np.uint8),
@@ -1003,14 +1016,6 @@ def _process_chunk_eyes(
                 "orig_frame": (np.clip(orig_eye[-1],0,1)*255).astype(np.uint8),
                 "frame": (np.clip(out_eye[-1],0,1)*255).astype(np.uint8),
             }
-        if want_preview:
-            preview = {
-                "input": (np.clip(orig_eye[-1],0,1)*255).astype(np.uint8),
-                "restored_full": (np.clip(out_eye[-1],0,1)*255).astype(np.uint8),
-                "mask_full": (np.clip(mask_full[-1].detach().cpu().numpy(),0,1)*255).astype(np.uint8),
-                "mask": (np.clip(mask_full[-1].detach().cpu().numpy(),0,1)*255).astype(np.uint8),
-            }
-
         out_eyes.append(out_eye)
     combined = adapter.combine_eyes(out_eyes)
     out_u8 = np.clip(combined * 255.0 + 0.5, 0, 255).astype(np.uint8)
