@@ -760,7 +760,9 @@ class MosaicRestoreGUI:
         self._build_infer_tab()
         self._build_train_tab()
         self._build_inspector_tab()
+        self._load_settings()
         self.show_tab("infer")
+        self.master.protocol("WM_DELETE_WINDOW", self._on_close)
         self.master.after(60, self._drain_queue)
         self._start_env_check()
         self._write_log("GUI ready")
@@ -852,6 +854,53 @@ class MosaicRestoreGUI:
             self.master.option_add("*TCombobox*Listbox.selectForeground", FG)
             self.master.option_add("*TCombobox*Listbox.font", F_BODY)
         except tk.TclError:
+            pass
+
+    def _settings_path(self) -> Path:
+        base = getattr(self, "log_dir", ROOT / "artifacts" / "logs").parent
+        return base / "gui_settings.json"
+
+    def _collect_settings(self) -> dict[str, Any]:
+        data: dict[str, Any] = {}
+        for name, val in vars(self).items():
+            if name.endswith("_var") and hasattr(val, "get"):
+                try:
+                    data[name] = val.get()
+                except Exception:
+                    pass
+        return data
+
+    def _load_settings(self) -> None:
+        path = self._settings_path()
+        if not path.is_file():
+            return
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except Exception:
+            return
+        if not isinstance(data, dict):
+            return
+        for name, value in data.items():
+            var = getattr(self, name, None)
+            if var is not None and hasattr(var, "set"):
+                try:
+                    var.set(str(value))
+                except Exception:
+                    pass
+
+    def _save_settings(self) -> None:
+        path = self._settings_path()
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps(self._collect_settings(), ensure_ascii=False, indent=2), encoding="utf-8")
+        except Exception:
+            pass
+
+    def _on_close(self) -> None:
+        self._save_settings()
+        try:
+            self.master.destroy()
+        except Exception:
             pass
 
     def _build_shell(self) -> None:
