@@ -1397,7 +1397,8 @@ class MosaicRestoreGUI:
         tk.Label(inner, text="clean=full auto | censored=mask-only+heuristic", bg=SURFACE, fg=FG_SOFT, font=F_SMALL, anchor="w").grid(row=r, column=1, columnspan=2, sticky="w", pady=(0,0))
         r += 1
         self._form_label(inner, r, "Source")
-        self._combo(inner, self.train_source_type_var, ["clean", "censored"]).grid(row=r, column=1, sticky="w", pady=S(4))
+        cb = self._combo(inner, self.train_source_type_var, ["clean", "censored"])
+        cb.grid(row=r, column=1, columnspan=2, sticky="ew", pady=S(4))
         r += 1
         self._fields2(
             inner, r, "Mosaic regions",
