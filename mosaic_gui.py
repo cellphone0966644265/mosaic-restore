@@ -1279,7 +1279,7 @@ class MosaicRestoreGUI:
         self._fields2(
             inner, r, "Mask threshold",
             lambda f: PrefixedEntry(f, "THR", self.thr_var, bg=SURFACE, width=4),
-            lambda f: ThemedCheck(f, "Fixed THR", self.infer_thr_fixed_var, bg=SURFACE),
+            lambda f: CheckBox(f, "Fixed THR", self.infer_thr_fixed_var, bg=SURFACE),
         ); r += 1
         self._fields2(
             inner, r, "Regions min/max",
@@ -1466,7 +1466,7 @@ class MosaicRestoreGUI:
         self._fields2(
             inner, r, "Mask threshold",
             lambda f: PrefixedEntry(f, "THR", self.train_thresh_var, bg=SURFACE, width=4),
-            lambda f: ThemedCheck(f, "Fixed THR", self.train_thr_fixed_var, bg=SURFACE),
+            lambda f: CheckBox(f, "Fixed THR", self.train_thr_fixed_var, bg=SURFACE),
         ); r += 1
         self._fields2(
             inner, r, "LR / Precision",
