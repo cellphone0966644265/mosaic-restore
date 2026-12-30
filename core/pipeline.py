@@ -860,19 +860,19 @@ def _heuristic_mosaic_mask(frame_rgb: np.ndarray, min_area: int = 64, adapter: A
                 u1a,_ = sample_at_surface(dlon_s+dlon_s*0.15, dlat_s+dlat_s*0.15)
                 u2a,_ = sample_at_surface(dlon_s*2+dlon_s*0.15, dlat_s*2+dlat_s*0.15)
                 um1a,_ = sample_at_surface(-dlon_s+dlon_s*0.15, -dlat_s+dlat_s*0.15)
-                same0 = 1.0 - torch.clamp(torch.mean(torch.abs(c0-u0a), dim=0, keepdim=True)*25.0,0,1)
-                same1 = 1.0 - torch.clamp(torch.mean(torch.abs(c1-u1a), dim=0, keepdim=True)*25.0,0,1)
-                same2 = 1.0 - torch.clamp(torch.mean(torch.abs(c2-u2a), dim=0, keepdim=True)*25.0,0,1)
-                samem1= 1.0 - torch.clamp(torch.mean(torch.abs(cm1-um1a), dim=0, keepdim=True)*25.0,0,1)
+                same0 = 1.0 - torch.clamp(torch.mean(torch.abs(c0-u0a), dim=0, keepdim=True)*28.0,0,1)
+                same1 = 1.0 - torch.clamp(torch.mean(torch.abs(c1-u1a), dim=0, keepdim=True)*28.0,0,1)
+                same2 = 1.0 - torch.clamp(torch.mean(torch.abs(c2-u2a), dim=0, keepdim=True)*28.0,0,1)
+                samem1= 1.0 - torch.clamp(torch.mean(torch.abs(cm1-um1a), dim=0, keepdim=True)*28.0,0,1)
                 same = (same0*same1*same2*samem1).clamp(0,1)
 
-                b01 = torch.clamp(torch.mean(torch.abs(c0-c1), dim=0, keepdim=True)*14.0,0,1)
-                b12 = torch.clamp(torch.mean(torch.abs(c1-c2), dim=0, keepdim=True)*14.0,0,1)
-                bm10= torch.clamp(torch.mean(torch.abs(cm1-c0), dim=0, keepdim=True)*14.0,0,1)
+                b01 = torch.clamp(torch.mean(torch.abs(c0-c1), dim=0, keepdim=True)*15.0,0,1)
+                b12 = torch.clamp(torch.mean(torch.abs(c1-c2), dim=0, keepdim=True)*15.0,0,1)
+                bm10= torch.clamp(torch.mean(torch.abs(cm1-c0), dim=0, keepdim=True)*15.0,0,1)
                 boundary = (b01*b12*bm10).clamp(0,1)
                 mean_jump = (b01 + b12 + bm10) / 3.0
-                # mosaic: inside-cell uniform, across-cell jumps, periodic on sphere surface
-                s_kv = same * boundary * (mean_jump > 0.13).float() * (same > 0.30).float() * v
+                # mosaic on sphere: uniform inside cell, clear jumps across cell borders, periodic along kinh/vĩ
+                s_kv = same * boundary * (mean_jump > 0.15).float() * (same > 0.34).float() * v
                 kin_vi_scores.append(s_kv)
 
             s = torch.sqrt(torch.clamp(kin_vi_scores[0]*kin_vi_scores[1], 0, 1)) * valid_t
