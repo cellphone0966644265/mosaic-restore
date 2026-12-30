@@ -569,49 +569,44 @@ class Trainer:
         union = (mask > 0.5).any(dim=1).any(dim=1)[0].detach().cpu().numpy()  # [H,W]
         ys, xs = np.where(union)
         if len(xs) == 0:
-            # fallback small spherical patch at center
-            center = np.array([1.0,0.0,0.0], dtype=np.float64)
+            center = np.array([1.0, 0.0, 0.0], dtype=np.float64)
+            radius = math.radians(12)
         else:
-            # use spherical center of mask pixels
             dirs = self.adapter.directions(h, w)
             pts = dirs[ys, xs]
             center = pts.mean(axis=0)
             n = np.linalg.norm(center)
-            center = center / n if n > 1e-9 else np.array([1.0,0.0,0.0], dtype=np.float64)
-        # estimate angular size from mask extent on sphere
-        if len(xs) > 0:
-            dirs = self.adapter.directions(h, w)
-            pts = dirs[ys, xs]
+            center = center / n if n > 1e-9 else np.array([1.0, 0.0, 0.0], dtype=np.float64)
             ang = np.arccos(np.clip(np.abs(pts @ center), -1, 1))
             radius = float(np.percentile(ang, 95)) * (1.0 + pad_ratio)
             radius = float(np.clip(radius, math.radians(4), math.radians(45)))
-        else:
-            radius = math.radians(12)
         patch_size = 128
         dirs_patch = tangent_patch_directions(center, radius, radius, patch_size, 0.0)
-        grid_np, valid_patch = self.adapter.normalized_coords(dirs_patch)
-        grid = torch.as_tensor(grid_np.astype(np.float32), device=x.device).unsqueeze(0)
-        # sample all frames/batch into tangent patch
+        grid_np, _valid_patch = self.adapter.normalized_coords(dirs_patch)
+        grid = torch.as_tensor(grid_np.astype(np.float32), device=x.device).unsqueeze(0).contiguous()
+
+        # sample all frames/batch into tangent patch (spherical grid)
         def sample_bt(tensor):
             tb, tt = tensor.shape[0], tensor.shape[1]
-            bt = tensor.reshape(tb*tt, tensor.shape[2], h, w)
-            out = F.grid_sample(bt, grid.expand(tb*tt,-1,-1,-1), mode='bilinear', padding_mode='border', align_corners=False)
+            bt = tensor.reshape(tb * tt, tensor.shape[2], h, w).contiguous()
+            g = grid.expand(tb * tt, -1, -1, -1).contiguous()
+            out = F.grid_sample(bt, g, mode='bilinear', padding_mode='border', align_corners=False)
             return out.reshape(tb, tt, tensor.shape[2], patch_size, patch_size)
+
         x = sample_bt(x)
         y = sample_bt(y)
         mask = sample_bt(mask)
-        # sw may be [1,1,1,H,W] broadcast weight
-        if sw.shape[0] == 1 and sw.shape[1] == 1 and (b != 1 or t != 1):
-            sw = sample_bt(sw)  # keep [1,1,1,P,P]
-        else:
-            sw = sample_bt(sw)
-        # focus: outside mask+context -> black
+        sw = sample_bt(sw)
+        # focus: outside mask+context -> black (in spherical patch)
         focus = (mask > 0.1).float()
-        k = max(3, min(31, (patch_size//20)*2+1))
-        kernel = torch.ones(1,1,k,k, device=x.device, dtype=x.dtype)
-        focus_ctx = torch.clamp(F.conv2d(focus.reshape(-1,1,patch_size,patch_size), kernel, padding=k//2), 0, 1).reshape(b*t,1,patch_size,patch_size)
-        x_flat = x.reshape(b*t,3,patch_size,patch_size) * focus_ctx
-        x = x_flat.reshape(b,t,3,patch_size,patch_size)
+        k = max(3, min(31, (patch_size // 20) * 2 + 1))
+        kernel = torch.ones(1, 1, k, k, device=x.device, dtype=x.dtype)
+        focus_ctx = torch.clamp(
+            F.conv2d(focus.reshape(-1, 1, patch_size, patch_size), kernel, padding=k // 2),
+            0, 1,
+        ).reshape(b * t, 1, patch_size, patch_size)
+        x_flat = x.reshape(b * t, 3, patch_size, patch_size) * focus_ctx
+        x = x_flat.reshape(b, t, 3, patch_size, patch_size)
         return x, y, mask, sw
 
     def _prep_batch(self, frames_clean: np.ndarray, generator: SphericalSyntheticMosaicGenerator):
