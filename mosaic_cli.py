@@ -388,6 +388,8 @@ def cmd_infer(args: argparse.Namespace) -> int:
         "margin_deg": args.margin_deg,
         "feather_deg": args.feather_deg,
         "max_regions": args.max_regions,
+        "mask_mode": getattr(args, "mask_mode", None),
+        "expected_regions_per_eye": getattr(args, "expected_regions_per_eye", None),
     }
     for k, v in cli_map.items():
         if v is not None:
