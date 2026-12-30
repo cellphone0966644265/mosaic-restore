@@ -142,26 +142,35 @@ def _scaled_size(width: int, height: int, max_width: int | None) -> tuple[int, i
     return nw, nh
 
 
+def _spherical_resize_rgb(rgb_u8: np.ndarray, nw: int, nh: int, adapter_name: str = "180-sbs-eqr") -> np.ndarray:
+    """Resize by spherical sampling (not 2D resize)."""
+    import torch
+    from adapters import get_adapter
+    from core.spherical import sample_erp_torch
+    ad = get_adapter(adapter_name)
+    h, w = rgb_u8.shape[:2]
+    dirs = ad.directions(nh, nw)
+    t = torch.from_numpy(np.ascontiguousarray(rgb_u8.astype(np.float32)/255.0).transpose(2,0,1)).unsqueeze(0)
+    samp, _ = sample_erp_torch(t, dirs, ad, padding_mode="border")
+    out = (samp[0].detach().cpu().numpy().transpose(1,2,0)*255.0).clip(0,255).astype(np.uint8)
+    return out
+
+
 def load_sbs_frames(
     root: Path,
     rel_paths: list[str],
     *,
     max_width: int | None = None,
 ) -> np.ndarray:
-    """Load only the requested frames into float32 RGB [T,H,W,3] in [0,1].
-
-    When ``max_width`` is set, frames wider than that are downscaled before
-    conversion to float32 so large 4K/8K datasets never materialise whole
-    samples in host RAM.
-    """
+    """Load only the requested frames into float32 RGB [T,H,W,3] in [0,1]."""
     frames = []
     for rel in rel_paths:
         with Image.open(root / rel) as im:
-            rgb = im.convert("RGB")
-            nw, nh = _scaled_size(rgb.width, rgb.height, max_width)
-            if (nw, nh) != (rgb.width, rgb.height):
-                rgb = rgb.resize((nw, nh), Image.Resampling.BILINEAR)
-            arr = np.asarray(rgb, dtype=np.float32) / 255.0
+            rgb = np.asarray(im.convert("RGB"), dtype=np.uint8)
+            nw, nh = _scaled_size(rgb.shape[1], rgb.shape[0], max_width)
+            if (nw, nh) != (rgb.shape[1], rgb.shape[0]):
+                rgb = _spherical_resize_rgb(rgb, nw, nh)
+            arr = rgb.astype(np.float32) / 255.0
         frames.append(np.asarray(arr, dtype=np.float32))
     return np.stack(frames, axis=0)
 
@@ -423,14 +432,12 @@ class SphericalChunkDataset:
                     if found is None:
                         raise DatasetFormatError(f"frame {idx} not available in RAM cache")
                     arr = found
-            # resize if needed
+            # resize if needed (spherical sampling)
             rgb = np.asarray(arr, dtype=np.uint8)
             h, w = rgb.shape[:2]
             nw, nh = _scaled_size(w, h, self.max_width)
             if (nw, nh) != (w, h):
-                from PIL import Image
-
-                rgb = np.asarray(Image.fromarray(rgb).resize((nw, nh), Image.Resampling.BILINEAR), dtype=np.uint8)
+                rgb = _spherical_resize_rgb(rgb, nw, nh, self.adapter_name)
             frames.append((rgb.astype(np.float32) / 255.0))
             last = arr
         return np.stack(frames, axis=0)
