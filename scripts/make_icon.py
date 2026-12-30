@@ -141,15 +141,35 @@ def make_icon(size: int = 256) -> Image.Image:
     base = Image.alpha_composite(base, spark_glow)
     base = Image.alpha_composite(base, spark)
 
-    return base.resize((size, size), Image.LANCZOS)
+    import numpy as np, torch
+    from core.spherical import sample_erp_torch
+    from adapters import get_adapter
+    arr=np.asarray(base.convert('RGB'),dtype=np.uint8)
+    ad=get_adapter('180-sbs-eqr')
+    dirs=ad.directions(size,size)
+    t=torch.from_numpy(np.ascontiguousarray(arr.astype(np.float32)/255.0).transpose(2,0,1)).unsqueeze(0)
+    samp,_=sample_erp_torch(t,dirs,ad,padding_mode='border')
+    out=(samp[0].detach().cpu().numpy().transpose(1,2,0)*255).clip(0,255).astype(np.uint8)
+    return Image.fromarray(out)
 
 
 def main() -> int:
     OUT.mkdir(parents=True, exist_ok=True)
     icon = make_icon(256)
     icon.save(OUT / "icon.png")
-    icon.resize((64, 64), Image.LANCZOS).save(OUT / "icon-64.png")
-    icon.resize((32, 32), Image.LANCZOS).save(OUT / "icon-32.png")
+    # use spherical resize via build
+    import numpy as np, torch
+    from core.spherical import sample_erp_torch
+    from adapters import get_adapter
+    def _sr(im,size):
+        arr=np.asarray(im.convert('RGB'),dtype=np.uint8)
+        ad=get_adapter('180-sbs-eqr'); dirs=ad.directions(size,size)
+        t=torch.from_numpy(np.ascontiguousarray(arr.astype(np.float32)/255.0).transpose(2,0,1)).unsqueeze(0)
+        samp,_=sample_erp_torch(t,dirs,ad,padding_mode='border')
+        out=(samp[0].detach().cpu().numpy().transpose(1,2,0)*255).clip(0,255).astype(np.uint8)
+        return Image.fromarray(out)
+    _sr(icon,64).save(OUT / "icon-64.png")
+    _sr(icon,32).save(OUT / "icon-32.png")
     print(f"wrote {OUT / 'icon.png'}")
     return 0
 

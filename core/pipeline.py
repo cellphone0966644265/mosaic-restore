@@ -1260,10 +1260,14 @@ def save_preview_images(preview: dict[str, Any], out_prefix: str | Path) -> list
         return Image.fromarray(arr.astype(np.uint8), mode="RGB")
 
     if "mask" in preview and "spherical_patch" in preview:
-        mask = _to_rgb(preview["mask"]).resize((256, 256))
-        patch_img = _to_rgb(preview["spherical_patch"]).resize((256, 256))
-        restored = _to_rgb(preview.get("restored_full", preview.get("restored"))).resize((256, 256))
-        seam = _to_rgb(preview.get("seam_diff", preview.get("restored"))).resize((256, 256))
+        def _sph_resize(im, size=256):
+            from core.dataset import _spherical_resize_rgb
+            arr = np.asarray(im.convert("RGB"), dtype=np.uint8)
+            return Image.fromarray(_spherical_resize_rgb(arr, size, size))
+        mask = _sph_resize(_to_rgb(preview["mask"]))
+        patch_img = _sph_resize(_to_rgb(preview["spherical_patch"]))
+        restored = _sph_resize(_to_rgb(preview.get("restored_full", preview.get("restored"))))
+        seam = _sph_resize(_to_rgb(preview.get("seam_diff", preview.get("restored"))))
         canvas = Image.new("RGB", (256 * 4, 256), (0, 0, 0))
         for i, im in enumerate((mask, patch_img, restored, seam)):
             canvas.paste(im, (i * 256, 0))

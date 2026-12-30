@@ -130,7 +130,7 @@ def test_requirements_are_hardware_independent() -> None:
         if ln.strip() and not ln.lstrip().startswith("#")
     ]
     names = {re.split(r"[<>=!~\[ ]", ln, maxsplit=1)[0].lower() for ln in lines}
-    assert {"numpy", "pillow", "opencv-python-headless", "av", "safetensors", "pyyaml", "tqdm", "pytest"} <= names
+    assert {"numpy", "pillow", "av", "safetensors", "pyyaml", "tqdm", "pytest"} <= names
     # Hardware-specific runtime must come from setup-ai-*.sh, never from requirements.txt.
     assert "torch" not in names
     assert "torchvision" not in names

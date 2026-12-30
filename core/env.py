@@ -95,7 +95,7 @@ def _tooling() -> dict[str, Any]:
 
 def _modules() -> dict[str, Any]:
     result: dict[str, Any] = {}
-    for name in ("numpy", "PIL", "cv2", "av", "yaml", "safetensors", "pytest", "tkinter", "torchvision"):
+    for name in ("numpy", "PIL", "av", "yaml", "safetensors", "pytest", "tkinter", "torchvision"):
         try:
             mod = importlib.import_module(name)
             result[name] = getattr(mod, "__version__", "OK")
@@ -165,7 +165,7 @@ def verify_environment() -> EnvReport:
         issues.append("ffmpeg/ffprobe is required for streaming video decode/encode")
     for name, ver in modules.items():
         if isinstance(ver, str) and ver.startswith("MISSING"):
-            if name in ("numpy", "PIL", "yaml", "safetensors", "cv2"):
+            if name in ("numpy", "PIL", "yaml", "safetensors"):
                 issues.append(f"Required Python package missing: {name} ({ver})")
             elif name in ("tkinter", "av", "pytest"):
                 warnings.append(f"Optional package missing: {name} ({ver})")
