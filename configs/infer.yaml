@@ -2,7 +2,7 @@
 infer:
   format: 180-sbs-eqr       # adapter registry name (180-sbs-eqr, 360-mono-eqr, ...)
   chunk_size: 2             # temporal chunk streamed through ffmpeg pipes
-  tile_size: 32             # tangent spherical ROI patch size (auto-reduced on OOM)
+  tile_size: 64             # tangent spherical ROI patch size (multiple of 8, auto-reduced on OOM)
   mask_threshold: 0.14
   mask_threshold_fixed: false
   margin_deg: 1.5
@@ -19,7 +19,11 @@ infer:
   # height: null
   # fps: null
   min_region_pixels: 16
-  max_regions: 10
-mask_mode: auto
-expected_regions_per_eye: 0          # max mosaic regions to refine per frame
+  min_regions: 0
+  max_regions: 20
+  mask_mode: auto
+  expected_regions_per_eye: 0
   save_preview: null        # prefix path to save 4-panel preview PNGs
+  export_masks: false       # xuất thêm cặp (frame, mask) để người dùng kiểm chứng
+  export_masks_dir: null    # null = <output_stem>_masks cạnh video output
+  export_masks_stride: 1    # ghi mỗi N frame

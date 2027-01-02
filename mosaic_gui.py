@@ -884,7 +884,10 @@ class MosaicRestoreGUI:
             var = getattr(self, name, None)
             if var is not None and hasattr(var, "set"):
                 try:
-                    var.set(str(value))
+                    if isinstance(value, bool):
+                        var.set(value)
+                    else:
+                        var.set(str(value))
                 except Exception:
                     pass
 
@@ -1115,7 +1118,8 @@ class MosaicRestoreGUI:
     # ------------------------------------------------------------------ form helpers
     def _form_label(self, parent: tk.Widget, row: int, text: str) -> tk.Label:
         lbl = tk.Label(parent, text=text, bg=SURFACE, fg=MUTED, font=F_LABEL, anchor="w")
-        lbl.grid(row=row, column=0, sticky="w", padx=(0, S(10)), pady=S(3))
+        compact = bool(getattr(self, "_compact_form", False))
+        lbl.grid(row=row, column=0, sticky="w", padx=(0, S(10)), pady=S(2 if compact else 3))
         return lbl
 
     def _entry(self, parent: tk.Widget, var: tk.StringVar, *, font_obj: tuple | None = None) -> tk.Entry:
@@ -1143,11 +1147,12 @@ class MosaicRestoreGUI:
 
     def _entry_row(self, parent: tk.Widget, row: int, label: str, var: tk.StringVar, *, browse: str | None = None, filetypes: list[tuple[str, str]] | None = None) -> tk.Entry:
         self._form_label(parent, row, label)
+        compact = bool(getattr(self, "_compact_form", False))
         e = self._entry(parent, var)
-        e.grid(row=row, column=1, columnspan=1 if browse else 2, sticky="ew", pady=S(3), ipady=S(3))
+        e.grid(row=row, column=1, columnspan=1 if browse else 2, sticky="ew", pady=S(2 if compact else 3), ipady=S(2 if compact else 3))
         if browse:
             btn = make_button(parent, "…", lambda: self._browse(var, label, browse, filetypes=filetypes), kind="browse")
-            btn.grid(row=row, column=2, sticky="e", padx=(S(6), 0), pady=S(3))
+            btn.grid(row=row, column=2, sticky="e", padx=(S(6), 0), pady=S(2 if compact else 3))
         return e
 
     def _pair_frame(self, parent: tk.Widget, row: int, label: str) -> tk.Frame:
@@ -1207,8 +1212,9 @@ class MosaicRestoreGUI:
 
     def _fields3(self, parent: tk.Widget, row: int, label: str, specs: list[tuple[str, tk.StringVar]]) -> tk.Frame:
         self._form_label(parent, row, label)
+        compact = bool(getattr(self, "_compact_form", False))
         frame = tk.Frame(parent, bg=SURFACE)
-        frame.grid(row=row, column=1, columnspan=2, sticky="ew", pady=S(2))
+        frame.grid(row=row, column=1, columnspan=2, sticky="ew", pady=S(1 if compact else 2))
         for i, (prefix, var) in enumerate(specs):
             frame.columnconfigure(i, weight=1, uniform="f3")
             self._prefixed(frame, i, prefix, var, pad_left=(0 if i == 0 else 5))
@@ -1216,8 +1222,9 @@ class MosaicRestoreGUI:
 
     def _fields2(self, parent: tk.Widget, row: int, label: str, left_factory: Any, right_factory: Any) -> tk.Frame:
         self._form_label(parent, row, label)
+        compact = bool(getattr(self, "_compact_form", False))
         frame = tk.Frame(parent, bg=SURFACE)
-        frame.grid(row=row, column=1, columnspan=2, sticky="ew", pady=S(2))
+        frame.grid(row=row, column=1, columnspan=2, sticky="ew", pady=S(1 if compact else 2))
         frame.columnconfigure(0, weight=1, uniform="f2")
         frame.columnconfigure(1, weight=1, uniform="f2")
         left = left_factory(frame)
@@ -1246,12 +1253,15 @@ class MosaicRestoreGUI:
         self.tile_var = tk.StringVar(value="32")
         self.thr_var = tk.StringVar(value="0.14")
         self.infer_thr_fixed_var = tk.BooleanVar(value=False)
-        self.infer_min_regions_var = tk.StringVar(value="1")
-        self.infer_regions_var = tk.StringVar(value="10")
+        self.infer_min_regions_var = tk.StringVar(value="0")
+        self.infer_regions_var = tk.StringVar(value="20")
         self.mask_mode_var = tk.StringVar(value="auto")
         self.codec_var = tk.StringVar(value="libx264")
         self.crf_var = tk.StringVar(value="18")
         self.save_prev_var = tk.BooleanVar(value=True)
+        self.infer_export_masks_var = tk.BooleanVar(value=False)
+        self.infer_export_dir_var = tk.StringVar(value=str(self.out_dir / "mask_exports" / "infer"))
+        self.infer_export_stride_var = tk.StringVar(value="1")
         self.strict_var = tk.BooleanVar(value=False)
 
         outer, inner = self._form_card(tab, "Inference Setup", "S² pipeline")
@@ -1303,6 +1313,12 @@ class MosaicRestoreGUI:
         CheckBox(opt_frame, "Strict format", self.strict_var, bg=SURFACE).pack(side="left", padx=(0, S(14)))
         CheckBox(opt_frame, "Save preview PNG", self.save_prev_var, bg=SURFACE).pack(side="left")
         r += 1
+        self._fields2(
+            inner, r, "Export masks+frames",
+            lambda f: CheckBox(f, "Export mask/frame", self.infer_export_masks_var, bg=SURFACE),
+            lambda f: PrefixedEntry(f, "EVERY", self.infer_export_stride_var, bg=SURFACE, width=3),
+        ); r += 1
+        self._entry_row(inner, r, "Export dir", self.infer_export_dir_var, browse="dir"); r += 1
 
         self.infer_device = DeviceBanner(inner)
         self.infer_device.grid(row=r, column=0, columnspan=3, sticky="ew", pady=(S(8), S(6)))
@@ -1381,6 +1397,7 @@ class MosaicRestoreGUI:
 
     # ------------------------------------------------------------------ train tab
     def _build_train_tab(self) -> None:
+        self._compact_form = True
         tab = self._make_tab("train")
         tab.columnconfigure(0, weight=0, minsize=S(392))
         tab.columnconfigure(1, weight=1)
@@ -1401,8 +1418,8 @@ class MosaicRestoreGUI:
         self.spe_var = tk.StringVar(value="all")
         self.tchunk_var = tk.StringVar(value="4")
         self.batch_var = tk.StringVar(value="1")
-        self.train_min_regions_var = tk.StringVar(value="1")
-        self.train_max_regions_var = tk.StringVar(value="10")
+        self.train_min_regions_var = tk.StringVar(value="0")
+        self.train_max_regions_var = tk.StringVar(value="20")
         self.train_thresh_var = tk.StringVar(value="0.14")
         self.train_thr_fixed_var = tk.BooleanVar(value=False)
         self.train_max_width_var = tk.StringVar(value="0")
@@ -1417,13 +1434,20 @@ class MosaicRestoreGUI:
         self.lr_var = tk.StringVar(value="0.0002")
         self.tprec_var = tk.StringVar(value="fp32")
         self.resume_var = tk.StringVar(value="auto" if last_ckpt.is_file() else "")
+        self.train_export_masks_var = tk.BooleanVar(value=False)
+        self.train_export_dir_var = tk.StringVar(value=str(self.out_dir / "mask_exports" / "train"))
+        self.train_export_stride_var = tk.StringVar(value="1")
 
         outer, inner = self._form_card(tab, "Training Setup", "Video → spherical frames")
         outer.grid(row=0, column=0, sticky="nsew", padx=(0, S(12)))
         inner.columnconfigure(1, weight=1)
 
         r = 1
-        self._entry_row(inner, r, "Config YAML", self.train_cfg_var, browse="open", filetypes=[("YAML", "*.yaml *.yml"), ("All files", "*.*")]); r += 1
+        self._fields2(
+            inner, r, "Config / Resume",
+            lambda f: PrefixedEntry(f, "YAML", self.train_cfg_var, bg=SURFACE, width=10),
+            lambda f: PrefixedEntry(f, "CKPT", self.resume_var, bg=SURFACE, width=10),
+        ); r += 1
         self._entry_row(
             inner, r, "Input video", self.train_video_var, browse="open",
             filetypes=[("Video", "*.mp4 *.mov *.mkv *.webm *.m4v"), ("All files", "*.*")],
@@ -1452,11 +1476,9 @@ class MosaicRestoreGUI:
             lambda f: PrefixedEntry(f, "W", self.train_max_width_var, bg=SURFACE, width=4),
             lambda f: PrefixedEntry(f, "K", self.train_lookahead_var, bg=SURFACE, width=3),
         ); r += 1
-        tk.Label(inner, text="clean=full auto | censored=mask-only+heuristic", bg=SURFACE, fg=FG_SOFT, font=F_SMALL, anchor="w").grid(row=r, column=1, columnspan=2, sticky="w", pady=(0,0))
-        r += 1
-        self._form_label(inner, r, "Source")
+        self._form_label(inner, r, "Source clean/censored")
         cb = self._combo(inner, self.train_source_type_var, ["clean", "censored"])
-        cb.grid(row=r, column=1, columnspan=2, sticky="ew", pady=S(4))
+        cb.grid(row=r, column=1, columnspan=2, sticky="ew", pady=S(1 if getattr(self, "_compact_form", False) else 4))
         r += 1
         self._fields2(
             inner, r, "Mosaic regions",
@@ -1474,13 +1496,21 @@ class MosaicRestoreGUI:
             lambda f: self._combo(f, self.tprec_var, ["fp32", "bf16", "fp16", "auto"]),
         ); r += 1
 
-        self._entry_row(inner, r, "Resume ckpt", self.resume_var, browse="open", filetypes=[("Checkpoint", "*.pt *.pth"), ("All files", "*.*")]); r += 1
-
-        tk.Label(inner, textvariable=self.train_info_var, bg=SURFACE, fg=FG_SOFT, font=F_SMALL, anchor="w", justify="left", wraplength=S(420)).grid(row=r, column=0, columnspan=3, sticky="ew", pady=(S(2), 0))
+        # Export (compact): one row to keep train tab within 1366x768 self-test budget.
+        er = tk.Frame(inner, bg=SURFACE)
+        er.grid(row=r, column=0, columnspan=3, sticky="ew", pady=(S(2), 0))
+        CheckBox(er, "Export mask/frame", self.train_export_masks_var, bg=SURFACE).pack(side="left")
+        tk.Label(er, text="every", bg=SURFACE, fg=FG_SOFT, font=F_SMALL).pack(side="left", padx=(S(8), S(2)))
+        tk.Entry(er, textvariable=self.train_export_stride_var, width=3, bg=SURFACE_2, fg=FG,
+                 insertbackground=FG, relief="flat", highlightthickness=1,
+                 highlightbackground=BORDER, highlightcolor=ACCENT, font=F_BODY).pack(side="left")
+        tk.Label(er, text="dir", bg=SURFACE, fg=FG_SOFT, font=F_SMALL).pack(side="left", padx=(S(8), S(2)))
+        de = self._entry(er, self.train_export_dir_var)
+        de.pack(side="left", fill="x", expand=True)
+        make_button(er, "…", lambda: self._browse(self.train_export_dir_var, "Export dir", "dir"), kind="browse").pack(side="left", padx=(S(4), 0))
         r += 1
-
         self.train_device = DeviceBanner(inner)
-        self.train_device.grid(row=r, column=0, columnspan=3, sticky="ew", pady=(S(2), S(0)))
+        self.train_device.grid(row=r, column=0, columnspan=3, sticky="ew", pady=(S(0), S(0)))
         r += 1
 
         btn_row = tk.Frame(inner, bg=SURFACE)
@@ -1563,6 +1593,8 @@ class MosaicRestoreGUI:
             tk.Label(box, text=desc, bg=SURFACE_3, fg=MUTED, font=F_TINY, anchor="w", justify="left", wraplength=S(230)).pack(fill="x", padx=S(9), pady=(0, S(7)))
 
     # ------------------------------------------------------------------ inspector tab
+        self._compact_form = False
+
     def _build_inspector_tab(self) -> None:
         from adapters import list_adapters
 
@@ -1879,15 +1911,15 @@ class MosaicRestoreGUI:
         return f"{s // 60:02d}:{s % 60:02d}"
 
     def _infer_cfg(self) -> dict[str, Any]:
-        min_regions = int(self.infer_min_regions_var.get().strip() or 1)
-        max_regions = int(self.infer_regions_var.get().strip() or 10)
-        if min_regions < 1 or max_regions < min_regions:
-            raise ValueError("Regions must satisfy 1 <= min <= max")
+        min_regions = int(self.infer_min_regions_var.get().strip() or 0)
+        max_regions = int(self.infer_regions_var.get().strip() or 20)
+        if min_regions < 0 or max_regions < min_regions or max_regions < 1:
+            raise ValueError("Regions must satisfy 0 <= min <= max and max >= 1")
         cfg: dict[str, Any] = {
             "format": self.fmt_var.get().strip() or "180-sbs-eqr",
             "chunk_size": int(self.chunk_var.get().strip() or 2),
             "tile_size": int(self.tile_var.get().strip() or 32),
-            "mask_threshold": float(self.thr_var.get().strip() or 0.40),
+            "mask_threshold": float(self.thr_var.get().strip() or 0.14),
             "mask_threshold_fixed": bool(self.infer_thr_fixed_var.get()),
             "min_regions": min_regions,
             "max_regions": max_regions,
@@ -1900,9 +1932,11 @@ class MosaicRestoreGUI:
             "height": self._opt_int(self.h_var.get()),
             "fps": self._opt_float(self.fps_var.get()),
             "min_region_pixels": 16,
-            "max_regions": max_regions,
             "mask_mode": self.mask_mode_var.get().strip() or "auto",
             "expected_regions_per_eye": 0,
+            "export_masks": bool(getattr(self, "infer_export_masks_var", None).get()) if hasattr(self, "infer_export_masks_var") else False,
+            "export_masks_dir": (getattr(self, "infer_export_dir_var", None).get().strip() or None) if hasattr(self, "infer_export_dir_var") else None,
+            "export_masks_stride": max(1, int(getattr(self, "infer_export_stride_var", None).get().strip() or 1)) if hasattr(self, "infer_export_stride_var") else 1,
         }
         if bool(self.save_prev_var.get()):
             cfg["save_preview"] = str(self.out_dir / "preview" / "gui_run")
@@ -1913,10 +1947,10 @@ class MosaicRestoreGUI:
 
     def _train_overrides(self) -> dict[str, Any]:
         resume = self.resume_var.get().strip()
-        min_regions = int(self.train_min_regions_var.get().strip() or 1)
-        max_regions = int(self.train_max_regions_var.get().strip() or 10)
-        if min_regions < 1 or max_regions < min_regions:
-            raise ValueError("Mosaic regions must satisfy 1 <= min <= max")
+        min_regions = int(self.train_min_regions_var.get().strip() or 0)
+        max_regions = int(self.train_max_regions_var.get().strip() or 20)
+        if min_regions < 0 or max_regions < min_regions or max_regions < 1:
+            raise ValueError("Mosaic regions must satisfy 0 <= min <= max and max >= 1")
         overrides: dict[str, Any] = {
             "data.root": self.dataset_var.get().strip(),
             "data.chunk_size": int(self.tchunk_var.get().strip() or 4),
@@ -1928,7 +1962,7 @@ class MosaicRestoreGUI:
             "train.steps_per_epoch": parse_steps_per_epoch(self.spe_var.get()),
             "train.lr": float(self.lr_var.get().strip() or 2e-4),
             "train.precision": self.tprec_var.get().strip() or "fp32",
-            "train.mask_threshold": float(self.train_thresh_var.get().strip() or 0.40),
+            "train.mask_threshold": float(self.train_thresh_var.get().strip() or 0.14),
             "train.mask_threshold_fixed": bool(self.train_thr_fixed_var.get()),
             "train.checkpoint_dir": self.ckpt_dir_var.get().strip(),
             "train.resume": resume or None,
@@ -1942,6 +1976,9 @@ class MosaicRestoreGUI:
         raw_lh = self.train_lookahead_var.get().strip()
         if raw_lh:
             overrides["data.lookahead_chunks"] = max(1, int(float(raw_lh)))
+        overrides["train.export_masks"] = bool(getattr(self, "train_export_masks_var", None).get()) if hasattr(self, "train_export_masks_var") else False
+        overrides["train.export_masks_dir"] = (getattr(self, "train_export_dir_var", None).get().strip() or None) if hasattr(self, "train_export_dir_var") else None
+        overrides["train.export_masks_stride"] = max(1, int(getattr(self, "train_export_stride_var", None).get().strip() or 1)) if hasattr(self, "train_export_stride_var") else 1
         source_type = self.train_source_type_var.get().strip() if hasattr(self, 'train_source_type_var') else "clean"
         # 2 modes: clean -> full auto (synthetic mask); censored -> mask-only + heuristic
         if source_type == "censored":

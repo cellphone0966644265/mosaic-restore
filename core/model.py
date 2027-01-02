@@ -351,11 +351,18 @@ class UnifiedChunkModel(nn.Module):
         u2 = self.up2(torch.cat([u2, e0], dim=1), v)
         d = self.dec(u2, v)
 
-        residual = self.restore_head(d)
-        restored_p = torch.clamp(x0 + residual, 0.0, 1.0)
         logits_p = self.mask_head(d)
+        # Mask-conditioned residual: the restoration head is explicitly gated
+        # by the foreground mask probability so pixels outside the detected
+        # mosaic receive (near) zero residual.  The small floor keeps gradient
+        # flowing to the mask head early in training.
+        fg_logits = logits_p[:, 0:1]
+        gate = 0.05 + 0.95 * torch.sigmoid(fg_logits)
+        residual_p = self.restore_head(d) * gate
+        restored_p = torch.clamp(x0 + residual_p, 0.0, 1.0)
         if ph or pw:
             restored_p = restored_p[..., :h, :w]
+            residual_p = residual_p[..., :h, :w]
             logits_p = logits_p[..., :h, :w]
 
         restored = restored_p.view(b, t, 3, h, w)
@@ -364,6 +371,7 @@ class UnifiedChunkModel(nn.Module):
             "restored": restored,
             "mask_logits": logits,
             "masks": torch.sigmoid(logits),
+            "residual": residual_p.view(b, t, 3, h, w),
         }
         if return_aux:
             out["features"] = d.view(b, t, -1, h, w)

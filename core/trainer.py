@@ -15,7 +15,9 @@ import copy
 from dataclasses import dataclass
 import json
 import math
+import os
 from pathlib import Path
+import shutil
 import time
 from typing import Any, Callable
 
@@ -28,7 +30,13 @@ from .env import empty_cache, is_oom, select_device
 from .losses import TotalLoss
 from .metrics import evaluate_restoration, format_metrics
 from .model import ModelConfig, UnifiedChunkModel
-from .pipeline import _resolve_precision
+from .pipeline import (
+    _resolve_precision,
+    _normalize_patch_size,
+    _heuristic_eye_mask,
+    _select_threshold_for_eye_scores,
+    extract_regions_spherical,
+)
 from .spherical import seam_weight_map
 from .synthetic import GeneratorConfig, SphericalSyntheticMosaicGenerator
 
@@ -59,7 +67,7 @@ DEFAULT_TRAIN_CONFIG: dict[str, Any] = {
         "zero_prob": 0.10,
         "margin_deg": 1.5,
         "feather_deg": 1.0,
-        "block_deg_range": [4.5, 9.0],
+        "block_deg_range": [1.2, 8.0],
         "near_far_near_prob": 0.5,
         "near_far_pair_prob": 0.5,
         "motion_deg_per_frame": [0.15, 1.2],
@@ -84,10 +92,16 @@ DEFAULT_TRAIN_CONFIG: dict[str, Any] = {
         "checkpoint_dir": "artifacts/smoke/checkpoints",
         "checkpoint_every": 1,
         "val_every": 1,
+        "tile_size": 64,
+        "mask_threshold": 0.5,
+        "mask_threshold_fixed": False,
         "resume": None,
         "max_steps": None,
         "log_file": "artifacts/logs/train.log",
         "seed": None,
+        "export_masks": False,
+        "export_masks_dir": None,
+        "export_masks_stride": 10,
     },
 }
 
@@ -359,11 +373,29 @@ def load_checkpoint(path: str | Path, model: UnifiedChunkModel, optimizer: Any =
 
 
 def _archive_resume_files(ckpt_dir: Path, names: tuple[str, ...]) -> Path | None:
-    """Keep only last/best in checkpoint dir (no backup_* folders).
+    """Move an incompatible run's checkpoints into ``backup_<timestamp>/``.
 
-    User preference: training should update last.pt/best.pt in place.
+    Normal training keeps only best.pt / last.pt / history.json in the active
+    checkpoint directory.  Only when auto-resume detects an incompatible model
+    mode do we archive those files (never delete them) before starting fresh.
     """
-    return None
+    existing = [n for n in names if (ckpt_dir / n).is_file()]
+    if not existing:
+        return None
+    stamp = time.strftime("%Y%m%d_%H%M%S")
+    backup = ckpt_dir / f"backup_{stamp}"
+    suffix = 1
+    while backup.exists():
+        backup = ckpt_dir / f"backup_{stamp}_{suffix}"
+        suffix += 1
+    backup.mkdir(parents=True, exist_ok=True)
+    for name in existing:
+        src = ckpt_dir / name
+        try:
+            src.replace(backup / name)
+        except OSError:
+            shutil.move(str(src), str(backup / name))
+    return backup
 
 
 @dataclass
@@ -399,6 +431,17 @@ class Trainer:
         self.progress_cb = progress_cb
         tcfg = cfg.get("train", {})
         self.device = select_device(device or tcfg.get("device", "auto"))
+        # ROCm/MIOpen stability knobs (gfx1103): avoid exhaustive/unstable finds.
+        if self.device == "cuda":
+            os.environ.setdefault("MIOPEN_LOG_LEVEL", "3")
+            os.environ.setdefault("MIOPEN_FIND_MODE", "2")
+            os.environ.setdefault("MIOPEN_CONV_PRECISE_ROCM_TUNING", "0")
+            try:
+                import torch as _torch
+                if hasattr(_torch.backends, "cudnn"):
+                    _torch.backends.cudnn.benchmark = False
+            except Exception:
+                pass
         seed = int(tcfg.get("seed") or cfg.get("seed", 42))
         self.seed = seed
         set_seed(seed)
@@ -469,14 +512,16 @@ class Trainer:
         loss_cfg = dict(cfg.get("loss", {}))
         self.mask_only = bool(cfg.get("train", {}).get("mask_only", False))
         self.source_type = str(cfg.get("data", {}).get("source_type", "clean")).lower()
+        if self.source_type == "censored":
+            # Censored sources have no clean target: restoration is never trained
+            # from them, regardless of what the config/CLI requested.
+            self.mask_only = True
         if self.mask_only:
-            # Keep only mask-related losses; useful for censored/mask-only training.
-            for k in ("charbonnier", "edge", "perceptual", "temporal", "recon", "l1", "ssim"):
-                if k in loss_cfg:
-                    loss_cfg[k] = 0.0
-                else:
-                    loss_cfg.setdefault(k, 0.0)
-            loss_cfg.setdefault("mask", 1.0)
+            # Keep only mask-related losses (censored/mask-only).  Every
+            # restoration/identity term is locked to zero at the source.
+            for k in ("charbonnier", "edge", "perceptual", "temporal", "recon", "l1", "ssim", "identity", "roi_outside_weight"):
+                loss_cfg[k] = 0.0
+            loss_cfg["mask"] = max(float(loss_cfg.get("mask", 1.0) or 1.0), 1.0)
         self.loss_fn = TotalLoss(loss_cfg)
         self.seam_weights: dict[int, Any] = {}
         self.history: list[dict[str, Any]] = []
@@ -556,114 +601,212 @@ class Trainer:
         return batch
 
     def _focus_crop(self, x, y, mask, sw, pad_ratio=0.35, min_pad=12):
-        """Spherical tangent-patch crop around mask union (no 2D equirect crop)."""
+        """Spherical tangent-patch crop per eye around mask union.
+
+        Each eye is projected through its own local tangent frame (never a
+        flat 2-D SBS crop).  All batch items / eyes become the new batch
+        dimension so the model still sees one temporal chunk [T] per patch.
+        Returns x, y, mask, sw, roi_weight, patch_dirs, eye_ids.
+        """
         import torch
         import torch.nn.functional as F
-        from core.spherical import tangent_patch_directions
+        from .spherical import normalize, tangent_patch_directions
+
         b, t, _, h, w = mask.shape
-        union = (mask > 0.5).any(dim=1).any(dim=1)[0].detach().cpu().numpy()  # [H,W]
-        ys, xs = np.where(union)
-        if len(xs) == 0:
-            center = np.array([1.0, 0.0, 0.0], dtype=np.float64)
-            radius = math.radians(12)
-        else:
-            dirs = self.adapter.directions(h, w)
-            pts = dirs[ys, xs]
-            center = pts.mean(axis=0)
-            n = np.linalg.norm(center)
-            center = center / n if n > 1e-9 else np.array([1.0, 0.0, 0.0], dtype=np.float64)
-            ang = np.arccos(np.clip(np.abs(pts @ center), -1, 1))
-            radius = float(np.percentile(ang, 95)) * (1.0 + pad_ratio)
-            radius = float(np.clip(radius, math.radians(4), math.radians(45)))
-        patch_size = 128
-        dirs_patch = tangent_patch_directions(center, radius, radius, patch_size, 0.0)
-        grid_np, _valid_patch = self.adapter.normalized_coords(dirs_patch)
-        grid = torch.as_tensor(grid_np.astype(np.float32), device=x.device).unsqueeze(0).contiguous()
+        eye_count = int(self.adapter.eye_count)
+        if w % max(1, eye_count) != 0:
+            eye_count = 1
+        ew = w // eye_count
+        patch_size = _normalize_patch_size(self.cfg.get("train", {}).get("tile_size", 64), 64)
+        dirs_eye = self.adapter.directions(h, ew).astype(np.float64)
 
-        # sample all frames/batch into tangent patch (spherical grid) on GPU
-        def sample_bt(tensor):
-            tb, tt = tensor.shape[0], tensor.shape[1]
-            bt = tensor.reshape(tb * tt, tensor.shape[2], h, w).contiguous()
-            g = grid.expand(tb * tt, -1, -1, -1).contiguous()
-            with torch.no_grad():
-                out = F.grid_sample(bt, g, mode='bilinear', padding_mode='border', align_corners=False)
-            return out.reshape(tb, tt, tensor.shape[2], patch_size, patch_size)
+        x_out: list[torch.Tensor] = []
+        y_out: list[torch.Tensor] = []
+        m_out: list[torch.Tensor] = []
+        sw_out: list[torch.Tensor] = []
+        w_out: list[torch.Tensor] = []
+        dirs_out: list[np.ndarray] = []
+        eye_ids: list[int] = []
 
-        x = sample_bt(x)
-        y = sample_bt(y)
-        mask = sample_bt(mask)
-        sw = sample_bt(sw)
-        # focus: outside mask+context -> black (in spherical patch)
-        focus = (mask > 0.1).float()
-        k = max(3, min(31, (patch_size // 20) * 2 + 1))
-        kernel = torch.ones(1, 1, k, k, device=x.device, dtype=x.dtype)
-        focus_ctx = torch.clamp(
-            F.conv2d(focus.reshape(-1, 1, patch_size, patch_size), kernel, padding=k // 2),
-            0, 1,
-        ).reshape(b * t, 1, patch_size, patch_size)
-        x_flat = x.reshape(b * t, 3, patch_size, patch_size) * focus_ctx
-        x = x_flat.reshape(b, t, 3, patch_size, patch_size)
-        return x, y, mask, sw
+        for bi in range(b):
+            for e in range(eye_count):
+                sl = slice(e * ew, (e + 1) * ew)
+                xb = x[bi, :, :, :, sl].contiguous()                 # [T,3,h,ew]
+                yb = y[bi, :, :, :, sl].contiguous()                 # [T,3,h,ew]
+                mb = mask[bi, :, :, :, sl].contiguous()              # [T,1,h,ew]
+                swb = sw[0, :, :, :, sl] if sw.ndim == 5 else sw[:, :, :, sl]
+                swb = swb.reshape(-1, 1, h, ew)
+                if swb.shape[0] == 1 and t > 1:
+                    swb = swb.expand(t, -1, -1, -1)
+                union = (mb > 0.5).any(dim=0).any(dim=0).detach().cpu().numpy()
+                ys, xs = np.where(union)
+                if len(xs) == 0:
+                    center = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+                    radius = math.radians(12.0)
+                else:
+                    pts = dirs_eye[ys, xs]
+                    center = normalize(pts.mean(axis=0))
+                    if not np.all(np.isfinite(center)) or float(np.linalg.norm(center)) < 1e-6:
+                        center = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+                    ang = np.arccos(np.clip(pts @ center, -1.0, 1.0))
+                    radius = float(np.percentile(ang, 95)) * (1.0 + pad_ratio)
+                    radius = float(np.clip(radius, math.radians(4.0), math.radians(45.0)))
+                dirs_patch = tangent_patch_directions(center, radius, radius, patch_size, 0.0)
+                grid_np, _valid_patch = self.adapter.normalized_coords(dirs_patch)
+                grid = torch.as_tensor(grid_np.astype(np.float32), device=x.device)  # [P,P,2]
+
+                def _samp(tens: torch.Tensor) -> torch.Tensor:
+                    g = grid.unsqueeze(0).expand(tens.shape[0], -1, -1, -1).contiguous()
+                    return F.grid_sample(tens, g, mode="bilinear", padding_mode="border", align_corners=False)
+
+                xt = _samp(xb)
+                yt = _samp(yb)
+                mt = _samp(mb)
+                swt = _samp(swb)
+                focus = (mt > 0.1).float()
+                k = max(3, min(31, (patch_size // 20) * 2 + 1))
+                kernel = torch.ones(1, 1, k, k, device=x.device, dtype=x.dtype)
+                focus_ctx = torch.clamp(
+                    F.conv2d(focus, kernel, padding=k // 2), 0.0, 1.0
+                )  # [T,1,P,P]
+                xt = xt * focus_ctx
+                x_out.append(xt.unsqueeze(0))
+                y_out.append(yt.unsqueeze(0))
+                m_out.append(mt.unsqueeze(0))
+                sw_out.append(swt.unsqueeze(0))
+                w_out.append(focus_ctx.unsqueeze(0))
+                dirs_out.append(dirs_patch)
+                eye_ids.append(e)
+
+        return (
+            torch.cat(x_out, dim=0),
+            torch.cat(y_out, dim=0),
+            torch.cat(m_out, dim=0),
+            torch.cat(sw_out, dim=0),
+            torch.cat(w_out, dim=0),
+            np.stack(dirs_out, axis=0),
+            eye_ids,
+        )
+
+    def _count_regions_mask(self, mask_np: np.ndarray, dirs: np.ndarray | None, thr: float = 0.5) -> int:
+        if dirs is None or mask_np.size == 0:
+            return 0
+        hard = (np.asarray(mask_np) >= thr).astype(np.float32)
+        if float(hard.sum()) <= 0.0:
+            return 0
+        regs = extract_regions_spherical(
+            hard, dirs, self.adapter,
+            min_pixels=max(1, int(self.cfg.get("infer", {}).get("min_region_pixels", 16) or 16)),
+            margin_deg=0.0, max_regions=100,
+        )
+        return len(regs)
 
     def _prep_batch(self, frames_clean: np.ndarray, generator: SphericalSyntheticMosaicGenerator):
         import torch
 
-        if self.source_type == "censored" and self.mask_only:
-            # Censored input: no clean target. Use heuristic square-mosaic mask as target.
-            from core.pipeline import _heuristic_mosaic_mask, extract_regions_spherical
-            x = torch.from_numpy(np.ascontiguousarray(frames_clean.transpose(0, 1, 4, 2, 3))).to(self.device)
-            y = x.detach()
-            masks = []
-            per_eye_counts = []
-            bsz, tlen, h, w, _ = frames_clean.shape
+        if self.source_type == "censored" or self.mask_only:
+            # Censored input: no clean target. The heuristic square-mosaic mask
+            # is the mask target and every restoration loss is zeroed (locked in
+            # __init__ as well, so restoring from this source is impossible).
+            x_full = torch.from_numpy(
+                np.ascontiguousarray(frames_clean.transpose(0, 1, 4, 2, 3))
+            ).to(self.device)
+            bsz, tlen, _, h, w = x_full.shape
+            eye_count = int(self.adapter.eye_count)
+            if w % max(1, eye_count) != 0:
+                eye_count = 1
+            ew = w // eye_count
+            dirs_eye = self.adapter.directions(h, ew)
+            valid_eye = self.adapter.in_domain(dirs_eye)
+            train_cfg = self.cfg.get("train", {})
+            default_thr = float(train_cfg.get("mask_threshold", 0.4))
+            fixed_thr = bool(train_cfg.get("mask_threshold_fixed", False))
+            min_regions = int(self.cfg.get("generator", {}).get("min_regions", 1) or 1)
+            max_regions = int(self.cfg.get("generator", {}).get("max_regions", 10) or 10)
+            min_pixels = int(self.cfg.get("infer", {}).get("min_region_pixels", 16) or 16)
+
+            mask_batch = []
+            all_counts: list[list[int]] = []
+            total_mask_pixels = 0
+            thresholds: list[float] = []
             for bi in range(bsz):
-                for ti in range(tlen):
-                    m = _heuristic_mosaic_mask(frames_clean[bi, ti], adapter=self.adapter)
-                    masks.append(m)
-                    # count per eye
-                    thr_cfg = float(self.cfg.get("train", {}).get("mask_threshold", 0.4))
-                    fixed_thr = bool(self.cfg.get("train", {}).get("mask_threshold_fixed", False))
-                    min_regions = int(self.cfg.get("generator", {}).get("min_regions", 1) or 1)
-                    max_regions = int(self.cfg.get("generator", {}).get("max_regions", 10) or 10)
-                    from core.pipeline import _select_threshold_for_regions
-                    # auto-select thr over full frame (both eyes) if not fixed
-                    dirs_full = self.adapter.directions(h, w)
-                    valid_np = self.adapter.in_domain(dirs_full)
-                    thr = _select_threshold_for_regions(m * valid_np.astype(np.float32), valid_np, self.adapter,
-                        min_regions=min_regions, max_regions=max_regions, default_thr=thr_cfg, fixed=fixed_thr, min_pixels=16)
-                    eye_counts = []
-                    full = (m > thr).astype(np.uint8)
-                    # split by adapter eye layout
-                    mid = w // 2
-                    for eidx, sl in enumerate([slice(0, mid), slice(mid, w)]):
-                        em = full[:, sl]
-                        if em.max() <= 0:
-                            eye_counts.append(0)
-                        else:
-                            # use connected components count via BFS
-                            from core.pipeline import _components_with_wrap
-                            labels, n = _components_with_wrap(em.astype(bool), wrap_lon=False)
-                            eye_counts.append(max(0, n-1))
-                    per_eye_counts.append(eye_counts)
-            mask_np = np.stack(masks, axis=0).reshape(bsz, tlen, 1, h, w)
+                # heuristic score per eye per frame (each eye is a hemisphere)
+                eye_scores: list[np.ndarray] = []
+                for e in range(eye_count):
+                    sl = slice(e * ew, (e + 1) * ew)
+                    frames_e = []
+                    for ti in range(tlen):
+                        frame = frames_clean[bi, ti, :, sl, :]
+                        frames_e.append(_heuristic_eye_mask(frame, self.adapter))
+                    eye_scores.append(np.stack(frames_e, axis=0).astype(np.float32))
+                thr, thr_info = _select_threshold_for_eye_scores(
+                    eye_scores, [valid_eye] * eye_count, self.adapter,
+                    min_regions=min_regions, max_regions=max_regions,
+                    default_thr=default_thr, fixed=fixed_thr, min_pixels=min_pixels,
+                )
+                thresholds.append(float(thr))
+                per_eye_hard = []
+                for e in range(eye_count):
+                    hard = ((eye_scores[e] >= thr) & valid_eye[None, ...]).astype(np.uint8)
+                    per_eye_hard.append(hard)
+                # count per eye on the last frame (comparable target/model logs)
+                frame_counts = []
+                for e in range(eye_count):
+                    hard_last = per_eye_hard[e][-1]
+                    if hard_last.any():
+                        regs = extract_regions_spherical(
+                            hard_last, dirs_eye, self.adapter,
+                            min_pixels=min_pixels, margin_deg=0.0, max_regions=100,
+                        )
+                        frame_counts.append(len(regs))
+                    else:
+                        frame_counts.append(0)
+                all_counts.append(frame_counts)
+                full_mask = np.concatenate(per_eye_hard, axis=-1)  # [T,h,w]
+                total_mask_pixels += int(full_mask.sum())
+                mask_batch.append(full_mask.astype(np.float32))
+            mask_np = np.stack(mask_batch, axis=0)[:, :, None, :, :]  # [B,T,1,h,w]
             mask = torch.from_numpy(mask_np.astype(np.float32)).to(self.device)
-            self._last_target_eye_counts = per_eye_counts
-            if float(mask_np.sum()) <= 0.0:
-                self._log(f"WARNING: censored mask heuristic found 0 mosaic pixels (target_regions_per_eye={per_eye_counts}). Check max_width/resolution or mosaic visibility.")
+            y = x_full.detach()
+            self._last_target_eye_counts = all_counts
+            self._last_mask_threshold = thresholds[0] if thresholds else default_thr
+            if total_mask_pixels <= 0:
+                self._log(
+                    f"WARNING: censored heuristic found 0 mosaic pixels "
+                    f"(target_regions_per_eye={all_counts}, thr={thresholds})"
+                )
             else:
-                self._log(f"censored target mask: regions_per_eye={per_eye_counts} mask_pixels={int((mask_np>0.5).sum())}")
+                self._log(
+                    f"censored target mask: source={self.source_type} mask_only={self.mask_only} "
+                    f"thr={thresholds} regions_per_eye={all_counts} "
+                    f"mask_pixels={total_mask_pixels}"
+                )
             sw = self._seam_tensor(h, w)
-            x, y, mask, sw = self._focus_crop(x, y, mask, sw)
-            return x, y, mask, sw, {"corrupted": frames_clean, "target": frames_clean, "mask": mask.detach().cpu().numpy(), "meta": {"pseudo": False, "mask_source": "heuristic", "target_regions_per_eye": per_eye_counts}}
+            x_c, y_c, mask_c, sw_c, roi_w, patch_dirs, eye_ids = self._focus_crop(
+                x_full, y, mask, sw
+            )
+            return x_c, y_c, mask_c, sw_c, roi_w, patch_dirs, eye_ids, {
+                "corrupted": frames_clean,
+                "target": frames_clean,
+                "mask": mask_np,
+                "meta": {
+                    "pseudo": True,
+                    "mask_source": "heuristic",
+                    "source_type": self.source_type,
+                    "mask_only": True,
+                    "target_regions_per_eye": all_counts,
+                    "thresholds": thresholds,
+                },
+            }
+
         synth = synthesize_chunk_batch(frames_clean, self.adapter, generator)
         x = torch.from_numpy(np.ascontiguousarray(synth["corrupted"].transpose(0, 1, 4, 2, 3))).to(self.device)
         y = torch.from_numpy(np.ascontiguousarray(synth["target"].transpose(0, 1, 4, 2, 3))).to(self.device)
         mask = torch.from_numpy(synth["mask"]).unsqueeze(2).to(self.device)
         b, t, _, h, w = x.shape
         sw = self._seam_tensor(h, w)
-        # ROI focus crop (variable size) to avoid full-frame tensor.
-        x, y, mask, sw = self._focus_crop(x, y, mask, sw)
-        return x, y, mask, sw, synth
+        x_c, y_c, mask_c, sw_c, roi_w, patch_dirs, eye_ids = self._focus_crop(x, y, mask, sw)
+        return x_c, y_c, mask_c, sw_c, roi_w, patch_dirs, eye_ids, synth
 
     def _autocast(self):
         import torch
@@ -675,36 +818,50 @@ class Trainer:
         )
 
     # ------------------------------------------------------------------ train
-    def _train_microbatch(self, x, y, mask, sw) -> dict[str, float]:
+    def _record_mask_regions(self, model_prob, target_mask, patch_dirs, eye_ids) -> None:
+        """Count target/model mosaic regions per original eye on tangent patches."""
+        import torch
+
+        try:
+            with torch.no_grad():
+                thr = float(self.cfg.get("train", {}).get("mask_threshold", 0.5))
+                pm_np = model_prob.detach().float().cpu().numpy()
+                tm_np = target_mask.detach().float().cpu().numpy()
+                n_eyes = (max(eye_ids) + 1) if eye_ids else 1
+                tgt: list[list[int]] = [[] for _ in range(n_eyes)]
+                pred: list[list[int]] = [[] for _ in range(n_eyes)]
+                for b in range(pm_np.shape[0]):
+                    e = int(eye_ids[b]) if eye_ids and b < len(eye_ids) else 0
+                    e = min(max(0, e), n_eyes - 1)
+                    d = patch_dirs[b] if patch_dirs is not None and b < len(patch_dirs) else None
+                    tgt[e].append(self._count_regions_mask(tm_np[b, -1], d, 0.5))
+                    pred[e].append(self._count_regions_mask(pm_np[b, -1], d, thr))
+                tgt_out = [int(round(float(np.mean(v)))) if v else 0 for v in tgt]
+                pred_out = [int(round(float(np.mean(v)))) if v else 0 for v in pred]
+                self._last_mask_regions = {
+                    "target_per_eye": tgt_out,
+                    "model_per_eye": pred_out,
+                    "threshold": thr,
+                    "unit": "regions/eye(last frame, tangent patch)",
+                }
+        except Exception:
+            self._last_mask_regions = None
+
+    def _train_microbatch(self, x, y, mask, sw, roi_w=None, patch_dirs=None, eye_ids=None) -> dict[str, float]:
         import torch
 
         self.optimizer.zero_grad(set_to_none=True)
         with self._autocast():
             out = self.model(x)
-            losses = self.loss_fn(out["restored"], y, out["mask_logits"], mask, weight=sw)
+            losses = self.loss_fn(
+                out["restored"], y, out["mask_logits"], mask,
+                weight=sw, roi_weight=roi_w, residual=out.get("residual"),
+            )
             total = losses["total"]
-        # region counts for activity (target vs model prediction)
-        try:
-            with torch.no_grad():
-                thr = float(self.cfg.get("train", {}).get("mask_threshold", 0.4))
-                pred = (torch.sigmoid(out["mask_logits"][:, :, 0]).detach().cpu().numpy() > thr)
-                tgt = (mask[:, :, 0].detach().cpu().numpy() > thr)
-                def _count_eyes(m4):
-                    b,t,h,w = m4.shape
-                    # take last frame of first batch
-                    mm = m4[0, -1]
-                    mid = w // 2
-                    from core.pipeline import _components_with_wrap
-                    c=[]
-                    for sl in [slice(0,mid), slice(mid,w)]:
-                        em = mm[:, sl].astype(bool)
-                        if em.max() <= 0: c.append(0)
-                        else:
-                            _, n = _components_with_wrap(em, wrap_lon=False); c.append(max(0,n-1))
-                    return c
-                self._last_mask_regions = {"target_per_eye": _count_eyes(tgt), "model_per_eye": _count_eyes(pred)}
-        except Exception:
-            self._last_mask_regions = None
+        self._record_mask_regions(
+            torch.sigmoid(out["mask_logits"][:, :, 0:1].float()),
+            mask, patch_dirs, eye_ids,
+        )
         if self.scaler is not None:
             self.scaler.scale(total).backward()
             self.scaler.unscale_(self.optimizer)
@@ -727,14 +884,15 @@ class Trainer:
         """Train one batch; on OOM halve the temporal chunk and accumulate gradients."""
         import torch
 
-        x, y, mask, sw, _ = self._prep_batch(frames_clean, self.generator)
+        x, y, mask, sw, roi_w, patch_dirs, eye_ids, _meta = self._prep_batch(frames_clean, self.generator)
         try:
-            losses = self._train_microbatch(x, y, mask, sw)
+            losses = self._train_microbatch(x, y, mask, sw, roi_w, patch_dirs, eye_ids)
+            self._export_train_batch(x, mask, meta={"phase": "train", "chunk": int(frames_clean.shape[1])})
             return losses, int(frames_clean.shape[1])
         except Exception as exc:
             if not is_oom(exc):
                 raise
-            del x, y, mask, sw
+            del x, y, mask, sw, roi_w
             empty_cache()
             self.optimizer.zero_grad(set_to_none=True)
             t = frames_clean.shape[1]
@@ -748,11 +906,15 @@ class Trainer:
             parts = [frames_clean[:, :mid], frames_clean[:, mid:]]
             loss_acc: dict[str, float] = {}
             for part in parts:
-                lx, ly, lm, lsw, _ = self._prep_batch(part, self.generator)
+                lx, ly, lm, lsw, lroi, _pd, _eid, _pm = self._prep_batch(part, self.generator)
+                self._export_train_batch(lx, lm, meta={"phase": "train_oom_split", "chunk": int(part.shape[1])})
                 try:
                     with self._autocast():
                         out = self.model(lx)
-                        losses = self.loss_fn(out["restored"], ly, out["mask_logits"], lm, weight=lsw)
+                        losses = self.loss_fn(
+                            out["restored"], ly, out["mask_logits"], lm,
+                            weight=lsw, roi_weight=lroi, residual=out.get("residual"),
+                        )
                         total = losses["total"] / len(parts)
                     if self.scaler is not None:
                         self.scaler.scale(total).backward()
@@ -761,11 +923,11 @@ class Trainer:
                     ld = {k: float(v.detach().cpu()) / len(parts) for k, v in losses.items()}
                     for k, v in ld.items():
                         loss_acc[k] = loss_acc.get(k, 0.0) + v
-                    del lx, ly, lm, out, losses
+                    del lx, ly, lm, lsw, lroi, out, losses
                 except Exception as exc2:
                     if not is_oom(exc2):
                         raise
-                    del lx, ly, lm
+                    del lx, ly, lm, lsw, lroi
                     empty_cache()
                     raise RuntimeError(
                         "Training OOM even after halving chunk; reduce data.chunk_size/model.base_channels."
@@ -794,25 +956,61 @@ class Trainer:
                 frames = self._collate_batch([idx])
                 # Deterministic mask each validation call: fresh seeded generator
                 gen = _generator_from_cfg(self.cfg, self.adapter, int(self.cfg.get("seed", 42)) + 7000 + idx)
-                x, y, mask, sw, _ = self._prep_batch(frames, gen)
+                x, y, mask, sw, roi_w, patch_dirs, eye_ids, _meta = self._prep_batch(frames, gen)
                 with self._autocast():
                     out = self.model(x)
-                    losses = self.loss_fn(out["restored"], y, out["mask_logits"], mask, weight=sw)
+                    losses = self.loss_fn(
+                        out["restored"], y, out["mask_logits"], mask,
+                        weight=sw, roi_weight=roi_w, residual=out.get("residual"),
+                    )
                 for k, v in losses.items():
                     loss_acc.setdefault(k, []).append(float(v.detach().cpu()))
-                m = evaluate_restoration(
-                    out["restored"].float().detach(),
-                    y.float().detach(),
-                    out["masks"][:, :, 0:1].float().detach(),
-                    mask.float().detach(),
-                    sw.detach(),
-                )
-                for k, v in m.items():
-                    metrics_acc.setdefault(k, []).append(float(v))
+                pred_prob = out["masks"][:, :, 0:1].float().detach()
+                # Evaluate per tangent patch with its own spherical direction grid.
+                per_item: list[dict[str, float]] = []
+                for bi in range(x.shape[0]):
+                    d = patch_dirs[bi] if patch_dirs is not None and bi < len(patch_dirs) else None
+                    per_item.append(evaluate_restoration(
+                        out["restored"][bi:bi + 1].float().detach(),
+                        y[bi:bi + 1].float().detach(),
+                        pred_prob[bi:bi + 1],
+                        mask[bi:bi + 1].float().detach(),
+                        sw[bi:bi + 1].detach(),
+                        adapter=self.adapter,
+                        dirs=d,
+                        mask_threshold=float(self.cfg.get("train", {}).get("mask_threshold", 0.5)),
+                        min_region_pixels=max(1, int(self.cfg.get("infer", {}).get("min_region_pixels", 16) or 16)),
+                    ))
+                if per_item:
+                    for k in per_item[0]:
+                        metrics_acc.setdefault(k, []).append(float(np.mean([m[k] for m in per_item])))
         self.model.train()
         result = {k: float(np.mean(v)) for k, v in metrics_acc.items()}
         result.update({f"val_{k}": float(np.mean(v)) for k, v in loss_acc.items()})
         return result
+
+    def _export_train_batch(self, x, mask, meta: dict[str, Any] | None = None) -> None:
+        ex = getattr(self, "_mask_exporter", None)
+        if ex is None or not ex.enabled:
+            return
+        # x: [B,T,3,H,W] float 0..1, mask: [B,T,1,H,W]
+        try:
+            b, t = x.shape[0], x.shape[1]
+            for bi in range(b):
+                for ti in range(t):
+                    idx = int(getattr(self, "_export_frame_cursor", 0))
+                    if not ex.should_export(idx):
+                        self._export_frame_cursor = idx + 1
+                        continue
+                    fr = (x[bi, ti].detach().float().clamp(0, 1).permute(1, 2, 0).cpu().numpy() * 255.0).astype(np.uint8)
+                    m = (mask[bi, ti, 0].detach().float().clamp(0, 1).cpu().numpy() * 255.0).astype(np.uint8)
+                    rec_meta = {"source_type": self.source_type, "step": int(self.global_step), "b": int(bi), "t": int(ti)}
+                    if isinstance(meta, dict):
+                        rec_meta.update({k: (v if isinstance(v, (int, float, str, bool)) or v is None else str(v)) for k, v in meta.items()})
+                    ex.save(idx, fr, m, meta=rec_meta)
+                    self._export_frame_cursor = idx + 1
+        except Exception as exc:
+            self._log(f"WARNING: mask export failed: {exc}")
 
     def fit(self, max_steps_override: int | None = None) -> TrainResult:
         import torch
@@ -849,13 +1047,21 @@ class Trainer:
             f"params={self.model.parameter_count()} train_chunks={len(self.train_indices)} val_chunks={len(self.val_indices)} "
             f"train_res={res}{res_note}"
         )
+        self._mask_exporter = None
+        self._export_frame_cursor = 0
+        if bool(tcfg.get("export_masks", False)):
+            from .mask_export import MaskFrameExporter
+            exdir = tcfg.get("export_masks_dir") or str(ckpt_dir / "mask_exports")
+            self._mask_exporter = MaskFrameExporter(exdir, stride=int(tcfg.get("export_masks_stride", 10) or 10), enabled=True)
+            self._log(f"export_masks enabled -> {exdir} (stride={self._mask_exporter.stride})")
         last_metrics = dict(self.best_metrics)
         last_checkpoint = ckpt_dir / "last.pt"
         best_checkpoint: Path | None = (ckpt_dir / "best.pt") if (ckpt_dir / "best.pt").is_file() else None
         epochs_done = 0
         start_time = time.time()
 
-        for epoch in range(self.start_epoch, epochs):
+        try:
+          for epoch in range(self.start_epoch, epochs):
             self.model.train()
             epoch_losses: list[dict[str, float]] = []
             for local_step in range(steps_per_epoch):
@@ -863,7 +1069,6 @@ class Trainer:
                     break
                 # deterministic cycling over train chunks; shuffle order per epoch
                 pos = (epoch * steps_per_epoch + local_step) % max(1, len(self.train_indices))
-                idx = self.train_indices[pos]
                 batch_indices = [self.train_indices[(pos + bi) % len(self.train_indices)] for bi in range(self.batch_size)]
                 frames = self._collate_batch(batch_indices)
                 step_t0 = time.perf_counter()
@@ -883,11 +1088,15 @@ class Trainer:
                 reg = getattr(self, '_last_mask_regions', None)
                 reg_s = ''
                 if reg:
-                    reg_s = f" regions target(L/R)={reg.get('target_per_eye')} model(L/R)={reg.get('model_per_eye')}"
+                    reg_s = (
+                        f" regions target={reg.get('target_per_eye')} model={reg.get('model_per_eye')} "
+                        f"thr={reg.get('threshold')} unit={reg.get('unit')}"
+                    )
+                mode_s = f" mode={'censored' if (self.source_type == 'censored' or self.mask_only) else 'clean'}"
                 msg = (
                     f"epoch {epoch + 1}/{epochs} step {self.global_step}/{total_steps} ({pct:5.1f}%) "
                     f"loss={losses['total']:.4f} charb={losses['charbonnier']:.4f} mask={losses['mask']:.4f} "
-                    f"lr={lr_now:.2e} t={step_time * 1000:.0f}ms chunk={used_t} ETA {eta/60:.1f}m{reg_s}"
+                    f"lr={lr_now:.2e} t={step_time * 1000:.0f}ms chunk={used_t} ETA {eta/60:.1f}m{mode_s}{reg_s}"
                 )
                 self._log(msg)
                 if self.progress_cb:
@@ -964,6 +1173,13 @@ class Trainer:
                         "step": self.global_step, "line": f"epoch {epoch + 1} finished",
                     }
                 )
+        finally:
+            try:
+                if getattr(self, "_mask_exporter", None) is not None:
+                    self._mask_exporter.close()
+                    self._log(f"export_masks done: {self._mask_exporter.count} frames -> {self._mask_exporter.out_dir}")
+            except Exception:
+                pass
         result = TrainResult(
             checkpoint_dir=str(ckpt_dir),
             last_checkpoint=str(last_checkpoint),

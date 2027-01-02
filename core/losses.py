@@ -24,6 +24,15 @@ def _prepare_weight(weight_map: torch.Tensor, target: torch.Tensor) -> torch.Ten
     return w
 
 
+def _combine_weights(a: torch.Tensor | None, b: torch.Tensor | None, target: torch.Tensor) -> torch.Tensor | None:
+    """Multiply two optional spatially-broadcast weights into [B,T,1,H,W]."""
+    if a is None:
+        return None if b is None else _prepare_weight(b, target)
+    if b is None:
+        return _prepare_weight(a, target)
+    return _prepare_weight(a, target) * _prepare_weight(b, target)
+
+
 class CharbonnierLoss(nn.Module):
     def __init__(self, eps: float = 1e-3):
         super().__init__()
@@ -84,10 +93,21 @@ class PerceptualDetailLoss(nn.Module):
         loss = torch.zeros((), dtype=pred.dtype, device=pred.device)
         p = pred
         q = target
+        w = _prepare_weight(weight, target) if weight is not None else None
         for s in range(self.scales):
             lp = self._laplacian(p)
             lq = self._laplacian(q)
-            term = torch.sqrt((lp - lq) ** 2 + 1e-6).mean()
+            diff = torch.sqrt((lp - lq) ** 2 + 1e-6)
+            if w is not None:
+                ws = w
+                if ws.shape[-2:] != diff.shape[-2:]:
+                    ws = F.interpolate(
+                        ws.reshape(-1, 1, ws.shape[-2], ws.shape[-1]),
+                        size=diff.shape[-2:], mode="bilinear", align_corners=False,
+                    ).reshape(*diff.shape[:2], 1, diff.shape[-2], diff.shape[-1])
+                term = (diff * ws).sum() / ws.sum().clamp_min(1e-6)
+            else:
+                term = diff.mean()
             # high-frequency spectral magnitude difference on luminance
             p_l = p.mean(dim=2)
             q_l = q.mean(dim=2)
@@ -100,10 +120,33 @@ class PerceptualDetailLoss(nn.Module):
             term = term + (hf * wfreq).mean()
             loss = loss + term
             if s < self.scales - 1 and min(p.shape[-2:]) > 8:
-                b, t, c, h, w = p.shape
-                p = F.avg_pool2d(p.reshape(b * t, c, h, w), 2).view(b, t, c, h // 2, w // 2)
-                q = F.avg_pool2d(q.reshape(b * t, c, h, w), 2).view(b, t, c, h // 2, w // 2)
+                b, t, c, h, w2 = p.shape
+                p = F.avg_pool2d(p.reshape(b * t, c, h, w2), 2).view(b, t, c, h // 2, w2 // 2)
+                q = F.avg_pool2d(q.reshape(b * t, c, h, w2), 2).view(b, t, c, h // 2, w2 // 2)
+                if w is not None:
+                    w = F.avg_pool2d(w.reshape(b * t, 1, w.shape[-2], w.shape[-1]), 2).view(
+                        b, t, 1, w.shape[-2] // 2, w.shape[-1] // 2
+                    )
         return loss / self.scales
+
+
+class IdentityOutsideMaskLoss(nn.Module):
+    """Penalise non-zero restoration residual outside the target mosaic mask."""
+
+    def forward(
+        self,
+        residual: torch.Tensor,
+        target_mask: torch.Tensor,
+        weight: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        m = _prepare_weight(target_mask, residual)
+        # Dilate mask slightly so the immediate boundary transition is free.
+        outside = 1.0 - F.max_pool2d(m.reshape(-1, 1, m.shape[-2], m.shape[-1]), 5, 1, 2)
+        outside = outside.reshape(m.shape)
+        if weight is not None:
+            outside = outside * _prepare_weight(weight, residual)
+        denom = outside.sum().clamp_min(1e-6)
+        return (residual.abs() * outside).sum() / denom
 
 
 class TemporalConsistencyLoss(nn.Module):
@@ -114,7 +157,11 @@ class TemporalConsistencyLoss(nn.Module):
         dt = target[:, 1:] - target[:, :-1]
         loss = torch.sqrt((dp - dt) ** 2 + 1e-6)
         if weight is not None:
-            w = _prepare_weight(weight, target[:, 1:])
+            w_full = _prepare_weight(weight, target)
+            if w_full.shape[1] == target.shape[1]:
+                w = w_full[:, 1:]
+            else:
+                w = w_full.expand(-1, target.shape[1] - 1, -1, -1, -1)
             return (loss * w).sum() / w.sum().clamp_min(1e-6)
         return loss.mean()
 
@@ -174,6 +221,8 @@ class TotalLoss(nn.Module):
             "perceptual": 0.15,
             "temporal": 0.15,
             "mask": 0.5,
+            "identity": 0.10,
+            "roi_outside_weight": 0.0,
         }
         self.weights = {**default, **(weights or {})}
         self.charb = CharbonnierLoss()
@@ -181,6 +230,7 @@ class TotalLoss(nn.Module):
         self.perc = PerceptualDetailLoss()
         self.temp = TemporalConsistencyLoss()
         self.mask = MaskLoss()
+        self.identity = IdentityOutsideMaskLoss()
 
     def forward(
         self,
@@ -190,18 +240,26 @@ class TotalLoss(nn.Module):
         target_mask: torch.Tensor,
         target_boundary: torch.Tensor | None = None,
         weight: torch.Tensor | None = None,
+        roi_weight: torch.Tensor | None = None,
+        residual: torch.Tensor | None = None,
     ) -> dict[str, torch.Tensor]:
-        l_char = self.charb(pred_restored, target, weight)
-        l_edge = self.edge(pred_restored, target, weight)
-        l_perc = self.perc(pred_restored, target)
-        l_temp = self.temp(pred_restored, target, weight)
+        rest_w = _combine_weights(weight, roi_weight, target)
+        l_char = self.charb(pred_restored, target, rest_w)
+        l_edge = self.edge(pred_restored, target, rest_w)
+        l_perc = self.perc(pred_restored, target, rest_w)
+        l_temp = self.temp(pred_restored, target, rest_w)
         m = self.mask(pred_logits, target_mask, target_boundary, weight)
+        if residual is not None:
+            l_id = self.identity(residual, target_mask, roi_weight if roi_weight is not None else weight)
+        else:
+            l_id = torch.zeros((), dtype=pred_restored.dtype, device=pred_restored.device)
         total = (
             self.weights["charbonnier"] * l_char
             + self.weights["edge"] * l_edge
             + self.weights["perceptual"] * l_perc
             + self.weights["temporal"] * l_temp
             + self.weights["mask"] * m["mask"]
+            + float(self.weights.get("identity", 0.0)) * l_id
         )
         return {
             "total": total,
@@ -213,4 +271,5 @@ class TotalLoss(nn.Module):
             "mask_bce": m["mask_bce"],
             "boundary_bce": m["boundary_bce"],
             "mask_dice": m["mask_dice"],
+            "identity": l_id,
         }

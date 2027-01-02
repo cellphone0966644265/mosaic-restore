@@ -168,7 +168,12 @@ def test_metrics_and_loss_weighting(device):
     assert mask_f1(torch.sigmoid(logits), mask) == pytest.approx(0.4, rel=1e-3)
     sw = torch.ones(1, 1, 1, 32, 32, device=device)
     m = evaluate_restoration(a, b, torch.rand(1, 2, 1, 32, 32, device=device), mask, sw)
-    assert set(m) == {"psnr", "ssim", "edge_sharpness", "mask_f1", "seam_error"}
+    expected = {
+        "psnr", "psnr_area", "ssim", "ssim_area", "edge_sharpness",
+        "mask_f1", "mask_boundary_f1", "regions_target", "regions_pred",
+        "region_count_err", "seam_error", "mask_boundary_error", "temporal_flicker",
+    }
+    assert set(m) == expected
     assert all(math.isfinite(v) for v in m.values())
     # Seam-weighted loss reacts to weights
     loss_fn = TotalLoss()

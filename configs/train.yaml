@@ -24,7 +24,7 @@ generator:
   zero_prob: 0.10
   margin_deg: 1.5
   feather_deg: 1.0
-  block_deg_range: [4.5, 9.0]
+  block_deg_range: [1.2, 8.0]   # real mosaic block ~1.5-2 deg .. large synthetic blocks
   near_far_near_prob: 0.5
   near_far_pair_prob: 0.5      # when >=2 regions: chance to force one near + one far
   motion_deg_per_frame: [0.15, 1.2]
@@ -48,7 +48,13 @@ train:
   device: auto               # auto -> ROCm CUDA (HIP) if available
   checkpoint_dir: artifacts/smoke/checkpoints
   checkpoint_every: 1
+  tile_size: 64              # shared train/infer spherical tangent patch size
+  mask_threshold: 0.5
+  mask_threshold_fixed: false
   val_every: 1
   resume: null               # path or "auto" (uses checkpoint_dir/last.pt)
   max_steps: null
   log_file: artifacts/logs/train.log
+  export_masks: false       # xuất thêm cặp (frame, mask) để người dùng kiểm chứng
+  export_masks_dir: null
+  export_masks_stride: 1

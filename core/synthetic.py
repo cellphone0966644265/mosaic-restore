@@ -34,14 +34,14 @@ class GeneratorConfig:
     zero_prob: float = 0.10
     margin_deg: float = 1.5
     feather_deg: float = 1.0
-    block_deg_range: tuple[float, float] = (4.5, 9.0)
+    block_deg_range: tuple[float, float] = (1.2, 8.0)
     near_far_near_prob: float = 0.5
     near_far_pair_prob: float = 0.5
     motion_deg_per_frame: tuple[float, float] = (0.15, 1.2)
     region_radius_near_deg: tuple[float, float] = (9.0, 20.0)
     region_radius_far_deg: tuple[float, float] = (3.5, 8.0)
     artifact_weights: dict[str, float] = field(
-        default_factory=lambda: {"pixelate": 0.55, "blur": 0.20, "quantize": 0.10, "jpeg": 0.15}
+        default_factory=lambda: {"pixelate": 0.60, "blur": 0.18, "quantize": 0.08, "jpeg": 0.14}
     )
 
 

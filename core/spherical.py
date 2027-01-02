@@ -368,6 +368,37 @@ def seam_weight_map(dirs: np.ndarray, adapter: Any) -> np.ndarray:
     return 1.0 + 2.0 * np.exp(-edge / 0.15)
 
 
+def solid_angle_pixel_areas(dirs: np.ndarray, adapter: Any) -> np.ndarray:
+    """Per-pixel solid angle estimate (steradians) for an ERP carrier.
+
+    ``dΩ = cos(lat) dlon dlat``.  Values are exact up to the local pixel
+    footprint and are intentionally zero outside the adapter's spherical
+    domain, so masks/metrics never weight nonexistent directions.
+    """
+    d = np.asarray(dirs, dtype=np.float64)
+    h, w = d.shape[:2]
+    valid = adapter.in_domain(d)
+    _lon, lat = angles_from_dirs(d)
+    dlon = adapter.lon_span / max(float(w), 1.0)
+    dlat = adapter.lat_span / max(float(h), 1.0)
+    area = np.maximum(np.cos(lat), 1e-4) * dlon * dlat
+    return np.where(valid, area, 0.0)
+
+
+def spherical_area_weight_map(dirs: np.ndarray, adapter: Any, min_weight: float = 0.05) -> np.ndarray:
+    """Area weight map normalised to mean 1 inside the valid spherical domain."""
+    area = solid_angle_pixel_areas(dirs, adapter)
+    valid = adapter.in_domain(dirs)
+    if not np.any(valid):
+        return np.zeros_like(area, dtype=np.float64)
+    # cos(lat) weighting; floor avoids exact pole singularity while preserving
+    # the equal-area behaviour on the sphere.
+    w = area / max(float(area[valid].max()), 1e-12)
+    w = np.maximum(w, float(min_weight)) * valid.astype(np.float64)
+    mean = float(w[valid].mean()) if np.any(valid) else 1.0
+    return w / max(mean, 1e-12)
+
+
 # ---------------------------------------------------------------------------
 # Torch helpers for sampling ERP <-> sphere <-> tangent patches
 # ---------------------------------------------------------------------------

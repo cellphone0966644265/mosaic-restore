@@ -21,14 +21,20 @@ from typing import Any
 def configure_rocm_env() -> dict[str, str]:
     """Set process-local ROCm/HIP env vars before torch is imported.
 
-    * MIOPEN_LOG_LEVEL=3 hides harmless missing-kernel warnings for gfx1103.
-    * HSA_OVERRIDE_GFX_VERSION is intentionally NOT set: native gfx1103 wheels
-      are installed, so we keep the native architecture.
-    * PYTORCH_HIP_ALLOC_CONF is intentionally NOT forced: on this ROCm 10.2 /
-      PyTorch 2.15 gfx1103 build, expandable_segments hangs H2D model transfer.
+    Stability-first defaults for AMD gfx1103 (ROCm 10.2 / PyTorch 2.15):
+    * MIOPEN_LOG_LEVEL=3 hides harmless missing-kernel warnings.
+    * MIOPEN_FIND_MODE=2 (FAST) avoids expensive/unstable exhaustive tuning.
+    * MIOPEN_DEBUG_DISABLE_FIND_DB=0 keeps FindDb enabled (default) but we do
+      not force risky tuning modes.
+    * HSA_OVERRIDE_GFX_VERSION is intentionally NOT set: native gfx1103 wheels.
+    * PYTORCH_HIP_ALLOC_CONF is intentionally NOT forced: expandable_segments
+      can hang H2D model transfer on this build.
     """
     defaults = {
         "MIOPEN_LOG_LEVEL": "3",
+        "MIOPEN_FIND_MODE": "2",
+        # Avoid noisy/unstable conv algorithm searches on small iGPU.
+        "MIOPEN_CONV_PRECISE_ROCM_TUNING": "0",
     }
     applied: dict[str, str] = {}
     for key, value in defaults.items():
@@ -206,6 +212,25 @@ def is_oom(exc: BaseException) -> bool:
     except Exception:
         pass
     return False
+
+
+def is_rocm_runtime_error(exc: BaseException) -> bool:
+    """Runtime failures that are often recoverable only by fallback/retry.
+
+    Includes MIOpen find/launch failures and HIP launch failures on ROCm.
+    """
+    msg = str(exc).lower()
+    needles = (
+        "hiperrorlaunchfailure",
+        "hip error",
+        "unspecified launch failure",
+        "miopen",
+        "no suitable algorithm",
+        "evaluateinvokers",
+        "device-side assert",
+        "invalid device function",
+    )
+    return any(n in msg for n in needles)
 
 
 def empty_cache() -> None:
